@@ -63,27 +63,6 @@ type MarketplaceStatusRule = {
   row_count: number;
 };
 
-type DemoRecord = {
-  order: string;
-  date: string;
-  sku: string;
-  description: string;
-  total: string;
-  reason?: string;
-};
-
-const demoNewRecords: DemoRecord[] = [
-  { order: "2000001001", date: "16/11/2026", sku: "LAMP-LED-9W", description: "Foco LED 9W luz blanca", total: "$249.00" },
-  { order: "2000001002", date: "16/11/2026", sku: "PANEL-18W", description: "Panel LED 18W", total: "$389.00" },
-  { order: "2000001003", date: "17/11/2026", sku: "TIRA-LED-5M", description: "Tira LED 5 metros", total: "$520.00" },
-];
-
-const demoProblemRecords: DemoRecord[] = [
-  { order: "2000001004", date: "16/11/2026", sku: "SKU-NUEVO-01", description: "Lámpara decorativa", total: "$799.00", reason: "SKU sin equivalencia en el catálogo" },
-  { order: "2000001005", date: "17/11/2026", sku: "PANEL-18W", description: "Panel LED 18W", total: "$389.00", reason: "La orden aparece duplicada en el reporte" },
-  { order: "2000001006", date: "17/11/2026", sku: "FOCO-12W", description: "Foco LED 12W", total: "$299.00", reason: "No se encontró la orden en el reporte de Odoo" },
-];
-
 function marketplaceStatusAction(value: string): MarketplaceStatusAction | null {
   switch (value) {
     case "unconfigured":
@@ -162,7 +141,6 @@ function App() {
   const [runs, setRuns] = useState<ReconRun[]>([]);
   const [selectedMlBatch, setSelectedMlBatch] = useState("");
   const [selectedOdooBatch, setSelectedOdooBatch] = useState("");
-  const [showDemo, setShowDemo] = useState(false);
   const [selectedRunId, setSelectedRunId] = useState("");
   const [runResults, setRunResults] = useState<ReconRunResult[]>([]);
   const [marketplaceStatusRules, setMarketplaceStatusRules] = useState<MarketplaceStatusRule[]>([]);
@@ -347,6 +325,22 @@ function App() {
     }
   }
 
+  async function deleteRun(run: ReconRun) {
+    if (!window.confirm(`¿Eliminar la corrida ${run.id.slice(0, 8)} y sus resultados?`)) return;
+    setMessage("");
+    try {
+      await api(`/api/v1/runs/${run.id}`, { method: "DELETE" });
+      setRuns((currentRuns) => currentRuns.filter((item) => item.id !== run.id));
+      if (selectedRunId === run.id) {
+        setSelectedRunId("");
+        setRunResults([]);
+      }
+      setMessage("Corrida y resultados eliminados.");
+    } catch (err) {
+      setMessage((err as Error).message);
+    }
+  }
+
   async function saveMarketplaceStatusRules() {
     setMessage("");
     try {
@@ -408,50 +402,7 @@ function App() {
                 </label>
               </div>
               <button disabled={!selectedMlBatch || !selectedOdooBatch} onClick={configureRun}>Cruzar información</button>
-              <button className="secondary demo-button" onClick={() => setShowDemo((visible) => !visible)}>
-                {showDemo ? "Ocultar escenario ficticio" : "Ver escenario ficticio"}
-              </button>
             </div>
-
-            {showDemo && (
-              <div className="demo-panel">
-                <div className="demo-heading">
-                  <div>
-                    <span className="demo-badge">DEMOSTRACIÓN · DATOS FICTICIOS</span>
-                    <h2>Resultado de ejemplo</h2>
-                    <p>Este escenario ilustra la presentación de resultados con datos inventados; no procesa las cargas seleccionadas ni guarda una corrida.</p>
-                  </div>
-                </div>
-                <div className="demo-summary">
-                  <div><strong>{demoNewRecords.length}</strong><span>Registros nuevos</span></div>
-                  <div><strong>{demoProblemRecords.length}</strong><span>Registros con problemas</span></div>
-                </div>
-                <h3>Registros nuevos</h3>
-                <div className="table-scroll">
-                  <table>
-                    <thead><tr><th>Orden ML</th><th>Fecha</th><th>SKU</th><th>Descripción</th><th>Total</th><th>Resultado</th></tr></thead>
-                    <tbody>{demoNewRecords.map((record) => (
-                      <tr key={record.order}>
-                        <td>{record.order}</td><td>{record.date}</td><td>{record.sku}</td><td>{record.description}</td><td>{record.total}</td>
-                        <td><span className="status active">Nueva</span></td>
-                      </tr>
-                    ))}</tbody>
-                  </table>
-                </div>
-                <h3>Registros con problemas</h3>
-                <div className="table-scroll">
-                  <table>
-                    <thead><tr><th>Orden ML</th><th>Fecha</th><th>SKU</th><th>Descripción</th><th>Total</th><th>Problema detectado</th></tr></thead>
-                    <tbody>{demoProblemRecords.map((record) => (
-                      <tr key={record.order}>
-                        <td>{record.order}</td><td>{record.date}</td><td>{record.sku}</td><td>{record.description}</td><td>{record.total}</td>
-                        <td><span className="status inactive">{record.reason}</span></td>
-                      </tr>
-                    ))}</tbody>
-                  </table>
-                </div>
-              </div>
-            )}
 
             <h2>Cargas realizadas</h2>
             <table>
@@ -477,7 +428,7 @@ function App() {
               <div className="empty-state">Todavía no hay corridas registradas.</div>
             ) : (
               <table>
-                <thead><tr><th>Corrida</th><th>Estado</th><th>Resumen</th><th>Fecha</th><th>Detalle</th></tr></thead>
+                <thead><tr><th>Corrida</th><th>Estado</th><th>Resumen</th><th>Fecha</th><th>Detalle</th><th>Acciones</th></tr></thead>
                 <tbody>{runs.map((run) => (
                   <tr key={run.id}>
                     <td>{run.id.slice(0, 8)}</td>
@@ -493,6 +444,7 @@ function App() {
                     <td><button className="secondary table-action" onClick={() => toggleRunResults(run.id)}>
                       {selectedRunId === run.id ? "Ocultar" : "Ver resultados"}
                     </button></td>
+                    <td><button className="danger table-action" onClick={() => deleteRun(run)}>Eliminar</button></td>
                   </tr>
                 ))}</tbody>
               </table>

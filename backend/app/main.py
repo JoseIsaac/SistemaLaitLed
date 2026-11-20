@@ -777,6 +777,20 @@ def list_runs(db: DbSession = Depends(get_db), user: User = Depends(require_user
     ]
 
 
+@app.delete("/api/v1/runs/{run_id}")
+def delete_run(run_id: str, db: DbSession = Depends(get_db), user: User = Depends(require_user)):
+    require_permission("cruce.ver", user)
+    run = db.query(ReconRun).filter(ReconRun.id == run_id).first()
+    if not run:
+        raise HTTPException(status_code=404, detail="Corrida no encontrada")
+
+    db.query(ReconRunResult).filter(ReconRunResult.run_id == run_id).delete()
+    db.delete(run)
+    add_audit(db, user.id, "runs.delete", f"Corrida {run_id}")
+    db.commit()
+    return {"ok": True}
+
+
 @app.post("/api/v1/runs", status_code=201)
 def create_run(payload: dict, db: DbSession = Depends(get_db), user: User = Depends(require_user)):
     require_permission("cruce.ver", user)

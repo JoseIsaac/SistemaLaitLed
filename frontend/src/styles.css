@@ -48,17 +48,7 @@ select { width: 100%; border: 1px solid #ccd3df; border-radius: 8px; padding: 11
 button:disabled { background: #aab4c5; cursor: not-allowed; }
 .empty-state { background: white; border: 1px solid #e5e9f0; border-radius: 12px; padding: 24px; color: #758096; }
 .table-action { padding: 7px 10px; white-space: nowrap; }
-.demo-button { justify-self: start; }
-.demo-panel { margin: 24px 0 32px; padding: 24px; background: #fffdf5; border: 1px solid #f1d88a; border-radius: 12px; display: grid; gap: 16px; }
-.demo-heading p { max-width: 760px; margin: 8px 0 0; color: #647084; }
-.demo-badge { display: inline-block; margin-bottom: 8px; color: #8a5a00; font-size: 12px; font-weight: 800; letter-spacing: .06em; }
-.demo-summary { display: flex; gap: 12px; }
-.demo-summary div { min-width: 170px; padding: 14px 16px; background: white; border: 1px solid #e8eaf0; border-radius: 10px; display: grid; gap: 4px; }
-.demo-summary strong { font-size: 24px; }
-.demo-summary span { color: #647084; font-size: 13px; }
-.demo-panel h3 { margin: 8px 0 0; }
 .table-scroll { overflow-x: auto; }
-.demo-panel .status.inactive { white-space: nowrap; }
 .run-results { margin-top: 20px; padding: 20px; background: white; border: 1px solid #e5e9f0; border-radius: 12px; display: grid; gap: 14px; }
 .run-results h3 { margin: 8px 0 0; }
 .section-description { margin: 8px 0 0; color: #647084; }
@@ -69,5 +59,4 @@ button:disabled { background: #aab4c5; cursor: not-allowed; }
   main { height: auto; overflow: visible; }
   .cards { grid-template-columns: 1fr; }
   .run-fields { grid-template-columns: 1fr; }
-  .demo-summary { flex-direction: column; }
 }
