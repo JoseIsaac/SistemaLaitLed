@@ -39,4 +39,4 @@ uvicorn app.main:app --reload
 - Las ventas nuevas, cambios de importe, estados especiales y pendientes logísticos se muestran en resultados separados; las coincidencias sin cambios se resumen.
 - Huella SHA-256 para detectar archivos ya cargados.
 - Persistencia de lotes y archivos originales.
-- La exportación a Odoo todavía no está implementada.
+- Exportación Excel de las ventas nuevas de una corrida con el diseño de seis columnas esperado por Odoo.

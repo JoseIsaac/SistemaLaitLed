@@ -131,6 +131,8 @@ function App() {
   const [users, setUsers] = useState<User[]>([]);
   const [roles, setRoles] = useState<{ id: string; name: string; permissions: string[] }[]>([]);
   const [message, setMessage] = useState("");
+  const [runNotice, setRunNotice] = useState("");
+  const [isRunRunning, setIsRunRunning] = useState(false);
   const [userFormOpen, setUserFormOpen] = useState(false);
   const [editingUser, setEditingUser] = useState<User | null>(null);
   const [formUsername, setFormUsername] = useState("");
@@ -144,8 +146,14 @@ function App() {
   const [selectedRunId, setSelectedRunId] = useState("");
   const [runResults, setRunResults] = useState<ReconRunResult[]>([]);
   const [marketplaceStatusRules, setMarketplaceStatusRules] = useState<MarketplaceStatusRule[]>([]);
+  const [newResultsPage, setNewResultsPage] = useState(1);
+  const [specialResultsPage, setSpecialResultsPage] = useState(1);
 
   const isAdmin = user?.permissions.includes("admin");
+  const newRunResults = runResults.filter((result) => result.category === "new");
+  const specialRunResults = runResults.filter((result) => result.category === "special");
+  const selectedRun = runs.find((run) => run.id === selectedRunId);
+  const pageSize = 10;
 
   async function load() {
     setMessage("");
@@ -153,6 +161,9 @@ function App() {
       if (page === "cruce") {
         setBatches(await api("/api/v1/batches"));
         setRuns(await api("/api/v1/runs"));
+        if (isAdmin) {
+          setMarketplaceStatusRules(await api("/api/v1/configuration/marketplace-statuses"));
+        }
       }
       if (page === "usuarios" && isAdmin) {
         setUsers(await api("/api/v1/users"));
@@ -292,6 +303,14 @@ function App() {
 
   async function configureRun() {
     setMessage("");
+    setRunNotice("");
+    const unconfiguredCount = marketplaceStatusRules.filter((rule) => rule.action === "unconfigured").length;
+    if (unconfiguredCount > 0) {
+      setMessage(`No se puede realizar el cruce: hay ${unconfiguredCount} variantes de Estado sin configurar.`);
+      return;
+    }
+    if (isRunRunning) return;
+    setIsRunRunning(true);
     try {
       const createdRun = await api("/api/v1/runs", {
         method: "POST",
@@ -303,10 +322,14 @@ function App() {
       const results = await api(`/api/v1/runs/${createdRun.id}/results`);
       setSelectedRunId(createdRun.id);
       setRunResults(results);
+      setNewResultsPage(1);
+      setSpecialResultsPage(1);
       await load();
-      setMessage("Cruce terminado. Consulta los registros nuevos y los casos especiales en el detalle de la corrida.");
+      setRunNotice(`Corrida terminada. Número: ${createdRun.id.slice(0, 8)}.`);
     } catch (err) {
       setMessage((err as Error).message);
+    } finally {
+      setIsRunRunning(false);
     }
   }
 
@@ -320,6 +343,8 @@ function App() {
     try {
       setRunResults(await api(`/api/v1/runs/${runId}/results`));
       setSelectedRunId(runId);
+      setNewResultsPage(1);
+      setSpecialResultsPage(1);
     } catch (err) {
       setMessage((err as Error).message);
     }
@@ -336,6 +361,34 @@ function App() {
         setRunResults([]);
       }
       setMessage("Corrida y resultados eliminados.");
+    } catch (err) {
+      setMessage((err as Error).message);
+    }
+  }
+
+  async function exportRun(runId: string) {
+    setMessage("");
+    const token = localStorage.getItem("laitled_token");
+    try {
+      const response = await fetch(`${API}/api/v1/runs/${runId}/export`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (!response.ok) {
+        const body = await response.json().catch(() => ({}));
+        throw new Error(body.detail || "No se pudo exportar la corrida");
+      }
+      const blob = await response.blob();
+      const disposition = response.headers.get("Content-Disposition") || "";
+      const filenameMatch = disposition.match(/filename=\"([^\"]+)\"/);
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = filenameMatch?.[1] || `laitled-corrida-${runId.slice(0, 8)}.xlsx`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      setMessage("Exportación a Odoo descargada.");
     } catch (err) {
       setMessage((err as Error).message);
     }
@@ -401,8 +454,34 @@ function App() {
                   </select>
                 </label>
               </div>
-              <button disabled={!selectedMlBatch || !selectedOdooBatch} onClick={configureRun}>Cruzar información</button>
+              {isAdmin && marketplaceStatusRules.filter((rule) => rule.action === "unconfigured").length > 0 && (
+                <div className="alert">
+                  Hay {marketplaceStatusRules.filter((rule) => rule.action === "unconfigured").length} variantes de Estado sin configurar.
+                  {" "}
+                  <button type="button" className="secondary" onClick={() => setPage("configuracion")}>
+                    Ir a Configuración
+                  </button>
+                </div>
+              )}
+              <button
+                disabled={
+                  !selectedMlBatch ||
+                  !selectedOdooBatch ||
+                  isRunRunning ||
+                  (isAdmin && marketplaceStatusRules.some((rule) => rule.action === "unconfigured"))
+                }
+                onClick={configureRun}
+              >
+                {isRunRunning ? "Procesando corrida..." : "Cruzar información"}
+              </button>
+              {isRunRunning && (
+                <div className="run-progress" role="status" aria-live="polite">
+                  <span className="clock-loader" aria-hidden="true" />
+                  <span>La corrida está trabajando. Espera un momento...</span>
+                </div>
+              )}
             </div>
+            {runNotice && <div className="run-notice" role="status" aria-live="polite">{runNotice}</div>}
 
             <h2>Cargas realizadas</h2>
             <table>
@@ -428,18 +507,11 @@ function App() {
               <div className="empty-state">Todavía no hay corridas registradas.</div>
             ) : (
               <table>
-                <thead><tr><th>Corrida</th><th>Estado</th><th>Resumen</th><th>Fecha</th><th>Detalle</th><th>Acciones</th></tr></thead>
+                <thead><tr><th>Corrida</th><th>Estado</th><th>Fecha</th><th>Detalle</th><th>Acciones</th></tr></thead>
                 <tbody>{runs.map((run) => (
                   <tr key={run.id}>
                     <td>{run.id.slice(0, 8)}</td>
                     <td>{run.status === "completed" ? "Terminada" : run.status}</td>
-                    <td>
-                      Nuevas: {run.summary.nuevas ?? 0}
-                      {" · "}Casos especiales: {run.summary.casos_especiales ?? run.summary.por_revisar ?? 0}
-                      {" · "}Pendientes logísticos: {run.summary.pendientes_logisticos ?? 0}
-                      {" · "}Sin cambios: {run.summary.sin_cambios ?? 0}
-                      {" · "}Odoo sin clave ignoradas: {run.summary.odoo_sin_numero_ignorados ?? 0}
-                    </td>
                     <td>{new Date(run.created_at).toLocaleString("es-MX")}</td>
                     <td><button className="secondary table-action" onClick={() => toggleRunResults(run.id)}>
                       {selectedRunId === run.id ? "Ocultar" : "Ver resultados"}
@@ -451,39 +523,82 @@ function App() {
             )}
             {selectedRunId && (
               <div className="run-results">
-                <h3>Registros nuevos</h3>
-                {runResults.filter((result) => result.category === "new").length === 0 ? (
+                <h3>Resumen de la corrida</h3>
+                <div className="run-summary-cards">
+                  <article className="run-summary-card">
+                    <strong>{newRunResults.length}</strong>
+                    <span>Registros nuevos</span>
+                  </article>
+                  <article className="run-summary-card">
+                    <strong>{specialRunResults.length}</strong>
+                    <span>Registros con problemas</span>
+                  </article>
+                </div>
+                {selectedRun && (
+                  <p className="run-summary-secondary">
+                    Pendientes logísticos: {selectedRun.summary.pendientes_logisticos ?? 0}
+                    {" · "}Sin cambios: {selectedRun.summary.sin_cambios ?? 0}
+                    {" · "}Odoo sin clave ignoradas: {selectedRun.summary.odoo_sin_numero_ignorados ?? 0}
+                  </p>
+                )}
+                <div className="section-heading">
+                  <h3>Registros nuevos</h3>
+                  <button
+                    className="secondary"
+                    onClick={() => exportRun(selectedRunId)}
+                    disabled={newRunResults.length === 0}
+                  >
+                    Exportar ventas nuevas a Odoo
+                  </button>
+                </div>
+                {newRunResults.length === 0 ? (
                   <div className="empty-state">No se encontraron ventas nuevas.</div>
                 ) : (
-                  <div className="table-scroll">
-                    <table>
-                      <thead><tr><th># de venta</th><th>Total Mercado Libre</th><th>Filas agrupadas</th></tr></thead>
-                      <tbody>{runResults.filter((result) => result.category === "new").map((result) => (
-                        <tr key={result.id}>
-                          <td>{result.sale_number}</td><td>{result.ml_total}</td><td>{result.ml_row_count}</td>
-                        </tr>
-                      ))}</tbody>
-                    </table>
-                  </div>
+                  <>
+                    <div className="table-scroll">
+                      <table>
+                        <thead><tr><th># de venta</th><th>Total Mercado Libre</th><th>Filas agrupadas</th></tr></thead>
+                        <tbody>{newRunResults.slice((newResultsPage - 1) * pageSize, newResultsPage * pageSize).map((result) => (
+                          <tr key={result.id}>
+                            <td>{result.sale_number}</td><td>{result.ml_total}</td><td>{result.ml_row_count}</td>
+                          </tr>
+                        ))}</tbody>
+                      </table>
+                    </div>
+                    <Pagination
+                      itemCount={newRunResults.length}
+                      page={newResultsPage}
+                      pageSize={pageSize}
+                      onPageChange={setNewResultsPage}
+                    />
+                  </>
                 )}
                 <h3>Casos especiales</h3>
-                {runResults.filter((result) => result.category === "special").length === 0 ? (
+                {specialRunResults.length === 0 ? (
                   <div className="empty-state">No se encontraron casos especiales.</div>
                 ) : (
-                  <div className="table-scroll">
-                    <table>
-                      <thead><tr><th># de venta</th><th>Total Mercado Libre</th><th>Total Odoo</th><th>Filas agrupadas</th><th>Motivo</th></tr></thead>
-                      <tbody>{runResults.filter((result) => result.category === "special").map((result) => (
-                        <tr key={result.id}>
-                          <td>{result.sale_number ?? "Sin número"}</td>
-                          <td>{result.ml_total ?? "No disponible"}</td>
-                          <td>{result.odoo_total ?? "No disponible"}</td>
-                          <td>{result.ml_row_count}</td>
-                          <td>{result.reason}</td>
-                        </tr>
-                      ))}</tbody>
-                    </table>
-                  </div>
+                  <>
+                    <div className="table-scroll">
+                      <table>
+                        <thead><tr><th># de venta</th><th>Total Mercado Libre</th><th>Total Odoo</th><th>Filas agrupadas</th><th>Motivo</th></tr></thead>
+                        <tbody>{specialRunResults.slice((specialResultsPage - 1) * pageSize, specialResultsPage * pageSize).map((result) => (
+                          <tr key={result.id}>
+                            <td>{result.sale_number ?? "Sin número"}</td>
+                            <td>{result.ml_total ?? "No disponible"}</td>
+                            <td>{result.odoo_total ?? "No disponible"}</td>
+                            <td>{result.ml_row_count}</td>
+                            <td>{result.reason}</td>
+                          </tr>
+                        ))}</tbody>
+                      </table>
+                    </div>
+                    <Pagination
+                      itemCount={specialRunResults.length}
+                      page={specialResultsPage}
+                      pageSize={pageSize}
+                      onPageChange={setSpecialResultsPage}
+                    />
+                  </>
                 )}
                 <h3>Pendientes logísticos</h3>
                 {runResults.filter((result) => result.category === "pending").length === 0 ? (
@@ -626,6 +741,38 @@ function UploadCard({ title, onFile }: { title: string; onFile: (file: File) => 
       <span>Seleccione un archivo .xlsx</span>
       <input type="file" accept=".xlsx" onChange={(event) => event.target.files?.[0] && onFile(event.target.files[0])} />
     </label>
+  );
+}
+
+function Pagination({
+  itemCount,
+  page,
+  pageSize,
+  onPageChange,
+}: {
+  itemCount: number;
+  page: number;
+  pageSize: number;
+  onPageChange: (page: number) => void;
+}) {
+  const pageCount = Math.ceil(itemCount / pageSize);
+  if (pageCount <= 1) return null;
+
+  const firstItem = (page - 1) * pageSize + 1;
+  const lastItem = Math.min(page * pageSize, itemCount);
+  return (
+    <nav className="pagination" aria-label="Paginación de resultados">
+      <span>Mostrando {firstItem}–{lastItem} de {itemCount}</span>
+      <div>
+        <button className="secondary" disabled={page === 1} onClick={() => onPageChange(page - 1)}>
+          Anterior
+        </button>
+        <span>Página {page} de {pageCount}</span>
+        <button className="secondary" disabled={page === pageCount} onClick={() => onPageChange(page + 1)}>
+          Siguiente
+        </button>
+      </div>
+    </nav>
   );
 }
 

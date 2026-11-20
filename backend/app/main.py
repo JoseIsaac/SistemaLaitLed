@@ -1,4 +1,5 @@
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -9,7 +10,8 @@ from pathlib import Path
 
 from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from openpyxl import load_workbook
+from fastapi.responses import StreamingResponse
+from openpyxl import Workbook, load_workbook
 from passlib.context import CryptContext
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
@@ -128,12 +130,17 @@ MERCADO_LIBRE_COLUMNS = [
 ]
 
 INVALID_FILE_STRUCTURE = "El archivo seleccionado no cuenta con la estructura establecida."
-UNCONFIGURED_STATUS_MESSAGE = "Se encontró un estado que no está registrado; ir al módulo Configuración."
+UNCONFIGURED_STATUS_MESSAGE = "Hay variantes de Estado sin configurar. Vaya a Configuración y asigna una acción a cada variante antes de cruzar."
 
 app = FastAPI(title="LAITLED API", version="1.0")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:5174",
+        "http://127.0.0.1:5174",
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -865,6 +872,44 @@ def list_run_results(run_id: str, db: DbSession = Depends(get_db), user: User = 
         }
         for item in results
     ]
+
+
+@app.get("/api/v1/runs/{run_id}/export")
+def export_run(run_id: str, db: DbSession = Depends(get_db), user: User = Depends(require_user)):
+    require_permission("cruce.ver", user)
+    run = db.query(ReconRun).filter(ReconRun.id == run_id).first()
+    if not run:
+        raise HTTPException(status_code=404, detail="Corrida no encontrada")
+
+    results = db.query(ReconRunResult).filter(
+        ReconRunResult.run_id == run_id,
+        ReconRunResult.category == "new",
+    ).order_by(ReconRunResult.sale_number).all()
+
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "Sheet1"
+    sheet.append(ODOO_COLUMNS)
+    for item in results:
+        sheet.append([
+            "",
+            "",
+            "",
+            item.sale_number or "",
+            item.ml_total or "",
+            "Venta nueva",
+        ])
+
+    output = io.BytesIO()
+    workbook.save(output)
+    output.seek(0)
+    add_audit(db, user.id, "runs.export", f"Corrida {run_id}: {len(results)} ventas nuevas")
+    db.commit()
+    return StreamingResponse(
+        output,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="laitled-ventas-nuevas-{run_id[:8]}.xlsx"'},
+    )
 
 
 @app.get("/api/v1/audit")
