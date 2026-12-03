@@ -2,10 +2,13 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import uuid
 import unicodedata
 from datetime import datetime, timedelta
+from datetime import date
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile
@@ -14,6 +17,7 @@ from fastapi.responses import StreamingResponse
 from openpyxl import Workbook, load_workbook
 from passlib.context import CryptContext
 from sqlalchemy import func
+from sqlalchemy import inspect, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as DbSession
 
@@ -43,6 +47,7 @@ from .schemas import (
     UserCreate,
     UserUpdate,
 )
+from .schemas import RunExportRequest
 
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
@@ -59,6 +64,21 @@ ODOO_COLUMNS = [
     "Estado",
 ]
 
+QUOTATION_COLUMNS = [
+    "Order Reference",
+    "Customer*",
+    "Order Date",
+    "Expiration",
+    "Payment Terms",
+    "Order Lines/Products*",
+    "Order Lines/Quantity",
+    "Order Lines/Unit Price",
+    "Order Lines/Taxes",
+    "Sales Team",
+    "Customer Reference",
+    "Tags",
+    "Numero de Venta ML",
+]
 MERCADO_LIBRE_COLUMNS = [
     "# de venta",
     "Fecha de venta",
@@ -131,6 +151,10 @@ MERCADO_LIBRE_COLUMNS = [
 
 INVALID_FILE_STRUCTURE = "El archivo seleccionado no cuenta con la estructura establecida."
 UNCONFIGURED_STATUS_MESSAGE = "Hay variantes de Estado sin configurar. Vaya a Configuración y asigna una acción a cada variante antes de cruzar."
+PACKAGE_STATUS_PATTERN = re.compile(r"^Paquete de ([1-9]\d*) productos?$", re.IGNORECASE)
+PACKAGE_HEADER_FILL = "FFB7B7B7"
+PACKAGE_HEADER_UNITS_FILL = "FFF4CCCC"
+PACKAGE_COMPONENT_FILL = "FFF3F3F3"
 
 app = FastAPI(title="LAITLED API", version="1.0")
 app.add_middleware(
@@ -189,9 +213,33 @@ def require_permission(permission: str, user: User):
         raise HTTPException(status_code=403, detail="No tiene permiso para realizar esta acción")
 
 
+def ensure_recon_package_details_column(database_engine):
+    table_name = ReconRunResult.__tablename__
+    inspector = inspect(database_engine)
+    if table_name not in inspector.get_table_names():
+        return
+    columns = {column["name"] for column in inspector.get_columns(table_name)}
+    if "package_details" in columns:
+        return
+    with database_engine.begin() as connection:
+        connection.execute(text(f"ALTER TABLE {table_name} ADD COLUMN package_details TEXT"))
+
+
+def ensure_recon_export_details_column(database_engine):
+    table_name = ReconRunResult.__tablename__
+    inspector = inspect(database_engine)
+    if table_name not in inspector.get_table_names():
+        return
+    columns = {column["name"] for column in inspector.get_columns(table_name)}
+    if "export_details" in columns:
+        return
+    with database_engine.begin() as connection:
+        connection.execute(text(f"ALTER TABLE {table_name} ADD COLUMN export_details TEXT"))
 @app.on_event("startup")
 def startup():
     Base.metadata.create_all(bind=engine)
+    ensure_recon_package_details_column(engine)
+    ensure_recon_export_details_column(engine)
     db = SessionLocal()
     try:
         admin_role = db.query(Role).filter(Role.name == "Administrador").first()
@@ -529,21 +577,150 @@ def read_mercado_libre_match_rows(path: Path):
         sale_position = positions["# de venta"]
         total_position = positions["Total (MXN)"]
         status_position = headers.index("Estado")
-        return [
-            (
-                row[sale_position] if sale_position < len(row) else None,
-                row[total_position] if total_position < len(row) else None,
-                str(row[status_position]).strip()
-                if status_position < len(row) and row[status_position] is not None
-                else "",
+        units_position = headers.index("Unidades")
+        sku_position = headers.index("SKU")
+        title_position = headers.index("Título de la publicación")
+        date_position = headers.index("Fecha de venta")
+        shipment_position = headers.index("Identificador de envío")
+        suggested_price_position = headers.index(
+            "Precio unitario para venta directa / Precio sugerido para reventa (MXN)"
+        )
+
+        def fill_color(cell):
+            fill = getattr(cell, "fill", None)
+            if fill is None:
+                return None
+            color = fill.fgColor
+            if fill.fill_type == "solid" and color.type == "rgb":
+                return color.rgb
+            return None
+
+        source_rows = []
+        for excel_row, cells in enumerate(sheet.iter_rows(min_row=7), start=7):
+            is_empty = not any(
+                cell.value is not None and str(cell.value).strip()
+                for cell in cells
             )
-            for row in sheet.iter_rows(min_row=7, values_only=True)
-            if any(value is not None and str(value).strip() for value in row)
-        ]
+            source_rows.append({
+                "excel_row": excel_row,
+                "sale_number": cells[sale_position].value,
+                "total": cells[total_position].value,
+                "status_value": (
+                    str(cells[status_position].value).strip()
+                    if cells[status_position].value is not None
+                    else ""
+                ),
+                "units": cells[units_position].value,
+                "sku": cells[sku_position].value,
+                "title": cells[title_position].value,
+                "order_date": cells[date_position].value,
+                "shipment_id": cells[shipment_position].value,
+                "suggested_unit_price": cells[suggested_price_position].value,
+                "is_empty": is_empty,
+                "status_fill": fill_color(cells[status_position]),
+                "units_fill": fill_color(cells[50]),
+            })
+
+        result = []
+        row_index = 0
+        while row_index < len(source_rows):
+            source_row = source_rows[row_index]
+            if source_row["is_empty"]:
+                row_index += 1
+                continue
+
+            sale_number = source_row["sale_number"]
+            total = source_row["total"]
+            status_value = source_row["status_value"]
+            package_match = PACKAGE_STATUS_PATTERN.fullmatch(status_value)
+            if not package_match:
+                line = {
+                    "sku": normalize_optional_text(source_row["sku"]),
+                    "title": normalize_optional_text(source_row["title"]),
+                    "units": source_row["units"],
+                    "suggested_unit_price": source_row["suggested_unit_price"],
+                }
+                result.append((
+                    sale_number,
+                    total,
+                    status_value,
+                    0,
+                    None,
+                    {
+                        "order_date": serialize_marketplace_date(source_row["order_date"]),
+                        "shipment_id": normalize_optional_text(source_row["shipment_id"]),
+                        "reference_sku": line["sku"],
+                        "order_lines": [line],
+                    },
+                ))
+                row_index += 1
+                continue
+
+            product_count = int(package_match.group(1))
+            component_rows = source_rows[row_index + 1:row_index + product_count + 1]
+            if len(component_rows) != product_count:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"El paquete de la fila {source_row['excel_row']} indica {product_count} productos, pero faltan filas de componentes.",
+                )
+            if (
+                source_row["status_fill"] != PACKAGE_HEADER_FILL
+                or source_row["units_fill"] != PACKAGE_HEADER_UNITS_FILL
+                or any(
+                    component["is_empty"]
+                    or component["excel_row"] != source_row["excel_row"] + offset
+                    or component["status_fill"] != PACKAGE_COMPONENT_FILL
+                    or component["units_fill"] != PACKAGE_COMPONENT_FILL
+                    for offset, component in enumerate(component_rows, start=1)
+                )
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"El paquete de la fila {source_row['excel_row']} no conserva el formato esperado en sus filas de componentes.",
+                )
+
+            package_details = [
+                {
+                    "sku": normalize_optional_text(component["sku"]),
+                    "title": normalize_optional_text(component["title"]),
+                    "units": component["units"],
+                    "suggested_unit_price": component["suggested_unit_price"],
+                }
+                for component in component_rows
+            ]
+            result.append((
+                sale_number,
+                total,
+                status_value,
+                product_count,
+                package_details,
+                {
+                    "order_date": serialize_marketplace_date(source_row["order_date"]),
+                    "shipment_id": normalize_optional_text(source_row["shipment_id"]),
+                    "reference_sku": normalize_optional_text(source_row["sku"]),
+                    "order_lines": package_details,
+                },
+            ))
+            row_index += product_count + 1
+
+        return result
     finally:
         workbook.close()
 
 
+def normalize_optional_text(value):
+    if value is None:
+        return None
+    normalized = str(value).strip()
+    return normalized or None
+
+
+def serialize_marketplace_date(value):
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    return normalize_optional_text(value)
 def persist_status_variants(db: DbSession, batch_id: str, status_counts: dict[str, int]):
     for status_value, row_count in status_counts.items():
         rule = db.query(MercadoLibreStatusRule).filter(
@@ -836,7 +1013,25 @@ def create_run(payload: dict, db: DbSession = Depends(get_db), user: User = Depe
     )
     db.add(run)
     db.flush()
-    db.add_all([ReconRunResult(run_id=run.id, **result) for result in match_rows])
+    db.add_all([
+        ReconRunResult(
+            run_id=run.id,
+            **{
+                **result,
+                "package_details": (
+                    json.dumps(result["package_details"], ensure_ascii=False)
+                    if result.get("package_details")
+                    else None
+                ),
+                "export_details": (
+                    json.dumps(result["export_details"], ensure_ascii=False)
+                    if result.get("export_details")
+                    else None
+                ),
+            },
+        )
+        for result in match_rows
+    ])
     add_audit(db, user.id, "runs.completed", f"ML: {ml_batch.filename}; Odoo: {odoo_batch.filename}")
     db.commit()
     db.refresh(run)
@@ -860,50 +1055,75 @@ def list_run_results(run_id: str, db: DbSession = Depends(get_db), user: User = 
     results = db.query(ReconRunResult).filter(ReconRunResult.run_id == run_id).order_by(
         ReconRunResult.category, ReconRunResult.sale_number
     ).all()
+    def result_category(item: ReconRunResult) -> str:
+        if item.category != "special":
+            return item.category
+        reason = item.reason or ""
+        if reason.startswith("El Total de Mercado Libre no coincide"):
+            return "amount_mismatch"
+        if (
+            reason.startswith("La fila de Mercado Libre no tiene # de venta")
+            or reason.startswith("Uno o más valores de Total (MXN) están vacíos")
+            or reason.startswith("El Total de Odoo está vacío o no es numérico")
+            or reason.startswith("Numero de Venta ML está duplicado")
+        ):
+            return "non_comparable"
+        return item.category
     return [
         {
             "id": item.id,
-            "category": item.category,
+            "category": result_category(item),
             "sale_number": item.sale_number,
             "ml_total": item.ml_total,
             "odoo_total": item.odoo_total,
+            "amount_difference": (
+                f"{Decimal(item.ml_total) - Decimal(item.odoo_total):+.2f}"
+                if result_category(item) == "amount_mismatch" and item.ml_total is not None and item.odoo_total is not None
+                else None
+            ),
             "ml_row_count": item.ml_row_count,
             "reason": item.reason,
+            "package_details": json.loads(item.package_details) if item.package_details else None,
         }
         for item in results
     ]
 
 
-@app.get("/api/v1/runs/{run_id}/export")
-def export_run(run_id: str, db: DbSession = Depends(get_db), user: User = Depends(require_user)):
+@app.post("/api/v1/runs/{run_id}/export")
+def export_run(
+    run_id: str,
+    payload: RunExportRequest,
+    db: DbSession = Depends(get_db),
+    user: User = Depends(require_user),
+):
     require_permission("cruce.ver", user)
     run = db.query(ReconRun).filter(ReconRun.id == run_id).first()
     if not run:
         raise HTTPException(status_code=404, detail="Corrida no encontrada")
 
+    if len(payload.result_ids) != len(set(payload.result_ids)):
+        raise HTTPException(status_code=400, detail="La selección contiene registros duplicados.")
     results = db.query(ReconRunResult).filter(
         ReconRunResult.run_id == run_id,
         ReconRunResult.category == "new",
+        ReconRunResult.id.in_(payload.result_ids),
     ).order_by(ReconRunResult.sale_number).all()
+    if len(results) != len(payload.result_ids):
+        raise HTTPException(
+            status_code=400,
+            detail="Uno o más registros seleccionados no son ventas nuevas de esta corrida.",
+        )
 
-    workbook = Workbook()
-    sheet = workbook.active
-    sheet.title = "Sheet1"
-    sheet.append(ODOO_COLUMNS)
-    for item in results:
-        sheet.append([
-            "",
-            "",
-            "",
-            item.sale_number or "",
-            item.ml_total or "",
-            "Venta nueva",
-        ])
-
+    workbook = build_quotations_workbook(results)
     output = io.BytesIO()
     workbook.save(output)
     output.seek(0)
-    add_audit(db, user.id, "runs.export", f"Corrida {run_id}: {len(results)} ventas nuevas")
+    add_audit(
+        db,
+        user.id,
+        "runs.export",
+        f"Corrida {run_id}: {len(results)} ventas nuevas seleccionadas",
+    )
     db.commit()
     return StreamingResponse(
         output,
@@ -912,6 +1132,131 @@ def export_run(run_id: str, db: DbSession = Depends(get_db), user: User = Depend
     )
 
 
+def parse_quotation_date(value, sale_number):
+    if value is None or not str(value).strip():
+        return None
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, date):
+        return value
+    else:
+        raw_value = str(value).strip()
+        try:
+            parsed = datetime.fromisoformat(raw_value.replace("Z", "+00:00"))
+        except ValueError:
+            try:
+                return date.fromisoformat(raw_value)
+            except ValueError as error:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"La fecha de venta de {sale_number} no tiene un formato válido para Odoo.",
+                ) from error
+    if parsed.tzinfo is not None:
+        parsed = parsed.replace(tzinfo=None)
+    return parsed
+
+
+def parse_quotation_number(value, field_name, sale_number):
+    if value is None or not str(value).strip():
+        raise HTTPException(
+            status_code=409,
+            detail=f"La venta {sale_number} no tiene un valor válido en {field_name}.",
+        )
+    try:
+        number = Decimal(str(value).strip().replace("$", "").replace(",", ""))
+    except InvalidOperation as error:
+        raise HTTPException(
+            status_code=409,
+            detail=f"La venta {sale_number} no tiene un valor numérico válido en {field_name}.",
+        ) from error
+    if not number.is_finite():
+        raise HTTPException(
+            status_code=409,
+            detail=f"La venta {sale_number} no tiene un valor numérico válido en {field_name}.",
+        )
+    return float(number)
+
+
+def build_quotations_workbook(results):
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "Quotations"
+    sheet.append(QUOTATION_COLUMNS)
+    for item in results:
+        sale_number = normalize_optional_text(item.sale_number)
+        if not sale_number:
+            raise HTTPException(
+                status_code=409,
+                detail="No se puede exportar una venta nueva sin su número de Mercado Libre.",
+            )
+        if not item.export_details:
+            raise HTTPException(
+                status_code=409,
+                detail=f"No hay detalle de productos para la venta {sale_number}; vuelva a ejecutar el cruce con el archivo de Mercado Libre.",
+            )
+        try:
+            details = json.loads(item.export_details)
+        except json.JSONDecodeError as error:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Los detalles de la venta {sale_number} no se pueden leer; vuelva a ejecutar el cruce.",
+            ) from error
+        order_lines = details.get("order_lines") if isinstance(details, dict) else None
+        if not isinstance(order_lines, list) or not order_lines:
+            raise HTTPException(
+                status_code=409,
+                detail=f"La venta {sale_number} no tiene líneas de producto para importar en Odoo.",
+            )
+
+        reference_sku = normalize_optional_text(details.get("reference_sku"))
+        shipment_id = normalize_optional_text(details.get("shipment_id"))
+        if shipment_id:
+            customer_reference = f"{reference_sku or ''} / {shipment_id}"
+        else:
+            customer_reference = reference_sku or ""
+        order_date = parse_quotation_date(details.get("order_date"), sale_number)
+
+        for line_index, line in enumerate(order_lines):
+            if not isinstance(line, dict):
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"La venta {sale_number} tiene una línea de producto con datos inválidos.",
+                )
+            sku = normalize_optional_text(line.get("sku"))
+            if not sku:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"La venta {sale_number} tiene una línea sin SKU; no puede importarse como producto en Odoo.",
+                )
+            quantity = parse_quotation_number(
+                line.get("units"),
+                "Order Lines/Quantity",
+                sale_number,
+            )
+            unit_price = parse_quotation_number(
+                line.get("suggested_unit_price"),
+                "Order Lines/Unit Price",
+                sale_number,
+            )
+
+            values = [""] * len(QUOTATION_COLUMNS)
+            if line_index == 0:
+                values[1] = "MERCADO LIBRE P. EN GRAL."
+                values[2] = order_date or ""
+                values[10] = customer_reference
+                values[12] = sale_number
+            values[5] = sku
+            values[6] = quantity
+            values[7] = unit_price
+            sheet.append(values)
+            if line_index == 0 and order_date is not None:
+                date_cell = sheet.cell(row=sheet.max_row, column=3)
+                date_cell.number_format = (
+                    "yyyy-mm-dd hh:mm:ss.000"
+                    if isinstance(order_date, datetime)
+                    else "yyyy-mm-dd"
+                )
+    return workbook
 @app.get("/api/v1/audit")
 def list_audit(db: DbSession = Depends(get_db), user: User = Depends(require_user)):
     require_permission("admin", user)

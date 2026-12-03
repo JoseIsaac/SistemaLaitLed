@@ -117,3 +117,5 @@ class ReconRunResult(Base):
     odoo_total = Column(String, nullable=True)
     ml_row_count = Column(Integer, nullable=False, default=1)
     reason = Column(Text, nullable=True)
+    package_details = Column(Text, nullable=True)
+    export_details = Column(Text, nullable=True)

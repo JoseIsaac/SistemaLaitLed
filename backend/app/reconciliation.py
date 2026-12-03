@@ -14,10 +14,7 @@ def normalize_sale_number(value) -> str:
         return ""
     if isinstance(value, float) and value.is_integer():
         return str(int(value))
-    normalized = str(value).strip()
-    if normalized.endswith(".0") and normalized[:-2].isdigit():
-        return normalized[:-2]
-    return normalized
+    return str(value).strip()
 
 
 def parse_money(value) -> Decimal | None:
@@ -36,10 +33,23 @@ def format_money(value: Decimal | None) -> str | None:
     return f"{value:.2f}" if value is not None else None
 
 
+def mercado_libre_row_parts(row):
+    if len(row) == 3:
+        return row[0], row[1], row[2], 0, None, None
+    if len(row) == 4:
+        return row[0], row[1], row[2], row[3], None, None
+    if len(row) == 5:
+        return row[0], row[1], row[2], row[3], row[4], None
+    if len(row) == 6:
+        return row[0], row[1], row[2], row[3], row[4], row[5]
+    raise ValueError("Cada fila de Mercado Libre debe tener tres valores y datos opcionales de producto.")
+
+
 def ensure_statuses_configured(mercado_libre_rows, status_actions):
     unknown_statuses = sorted({
         status_value or ""
-        for _, _, status_value in mercado_libre_rows
+        for row in mercado_libre_rows
+        for _, _, status_value, _, _, _ in [mercado_libre_row_parts(row)]
         if status_value not in status_actions or status_actions[status_value] == "unconfigured"
     })
     if unknown_statuses:
@@ -61,37 +71,84 @@ def reconcile_sales(odoo_rows, mercado_libre_rows, status_actions):
     mercado_libre_by_sale = defaultdict(list)
     pending_records = []
     special_records = []
-    for sale_number, raw_total, status_value in mercado_libre_rows:
+    non_comparable_records = []
+    for row in mercado_libre_rows:
+        sale_number, raw_total, status_value, package_product_count, package_details, export_details = (
+            mercado_libre_row_parts(row)
+        )
         key = normalize_sale_number(sale_number)
         total = parse_money(raw_total)
+        grouped_row_count = 1 + package_product_count
         if not key:
             action = status_actions[status_value]
-            category = "pending" if action == "pending" else "special"
-            target = pending_records if category == "pending" else special_records
-            reason = (
-                f"Estado configurado como Pendiente logístico: {status_value or '(Estado vacío)'}"
-                if action == "pending"
-                else f"Estado configurado como Caso especial: {status_value or '(Estado vacío)'}"
-                if action == "special"
-                else "La fila de Mercado Libre no tiene # de venta para emparejar"
-            )
+            if action == "pending":
+                category = "pending"
+                reason = f"Estado configurado como Pendiente logístico: {status_value or '(Estado vacío)'}"
+                target = pending_records
+            elif action == "special":
+                category = "special"
+                reason = f"Estado configurado como Caso especial: {status_value or '(Estado vacío)'}"
+                target = special_records
+            else:
+                category = "non_comparable"
+                reason = "La fila de Mercado Libre no tiene # de venta para emparejar"
+                target = non_comparable_records
             target.append({
                 "category": category,
                 "sale_number": None,
                 "ml_total": format_money(total),
                 "odoo_total": None,
-                "ml_row_count": 1,
+                "ml_row_count": grouped_row_count,
                 "reason": reason,
+                "package_details": package_details,
             })
             continue
-        mercado_libre_by_sale[key].append((total, status_value, status_actions[status_value]))
+        mercado_libre_by_sale[key].append(
+            (
+                total,
+                status_value,
+                status_actions[status_value],
+                package_product_count,
+                package_details,
+                export_details,
+            )
+        )
 
     new_records = []
-    unchanged_count = 0
+    matched_records = []
+    amount_mismatch_records = []
     for sale_number, sale_rows in mercado_libre_by_sale.items():
         row_totals = [row[0] for row in sale_rows]
         status_values = sorted({row[1] for row in sale_rows})
         actions = {row[2] for row in sale_rows}
+        grouped_row_count = sum(1 + row[3] for row in sale_rows)
+        package_details = [
+            product
+            for row in sale_rows
+            for product in (row[4] or [])
+        ] or None
+        available_export_details = [row[5] for row in sale_rows if row[5]]
+        export_details = None
+        if available_export_details:
+            export_details = {
+                "order_date": next(
+                    (item.get("order_date") for item in available_export_details if item.get("order_date")),
+                    None,
+                ),
+                "shipment_id": next(
+                    (item.get("shipment_id") for item in available_export_details if item.get("shipment_id")),
+                    None,
+                ),
+                "reference_sku": next(
+                    (item.get("reference_sku") for item in available_export_details if item.get("reference_sku")),
+                    None,
+                ),
+                "order_lines": [
+                    line
+                    for item in available_export_details
+                    for line in item.get("order_lines", [])
+                ],
+            }
         status_label = " / ".join(value or "(Estado vacío)" for value in status_values)
         grouped_total = (
             sum(row_totals, Decimal("0.00")).quantize(CENT)
@@ -104,8 +161,9 @@ def reconcile_sales(odoo_rows, mercado_libre_rows, status_actions):
                 "sale_number": sale_number,
                 "ml_total": format_money(grouped_total),
                 "odoo_total": None,
-                "ml_row_count": len(row_totals),
+                "ml_row_count": grouped_row_count,
                 "reason": f"Estado configurado como Caso especial: {status_label}",
+                "package_details": package_details,
             })
             continue
         if "pending" in actions:
@@ -114,18 +172,20 @@ def reconcile_sales(odoo_rows, mercado_libre_rows, status_actions):
                 "sale_number": sale_number,
                 "ml_total": format_money(grouped_total),
                 "odoo_total": None,
-                "ml_row_count": len(row_totals),
+                "ml_row_count": grouped_row_count,
                 "reason": f"Estado configurado como Pendiente logístico: {status_label}",
+                "package_details": package_details,
             })
             continue
         if any(total is None for total in row_totals):
-            special_records.append({
-                "category": "special",
+            non_comparable_records.append({
+                "category": "non_comparable",
                 "sale_number": sale_number,
                 "ml_total": None,
                 "odoo_total": None,
-                "ml_row_count": len(row_totals),
+                "ml_row_count": grouped_row_count,
                 "reason": f"Uno o más valores de Total (MXN) están vacíos o no son numéricos. Estado: {status_label}",
+                "package_details": package_details,
             })
             continue
 
@@ -137,49 +197,107 @@ def reconcile_sales(odoo_rows, mercado_libre_rows, status_actions):
                 "sale_number": sale_number,
                 "ml_total": format_money(ml_total),
                 "odoo_total": None,
-                "ml_row_count": len(row_totals),
+                "ml_row_count": grouped_row_count,
                 "reason": None,
+                "package_details": package_details,
+                "export_details": export_details,
             })
             continue
 
         if len(existing_records) > 1:
-            special_records.append({
-                "category": "special",
+            non_comparable_records.append({
+                "category": "non_comparable",
                 "sale_number": sale_number,
                 "ml_total": format_money(ml_total),
                 "odoo_total": None,
-                "ml_row_count": len(row_totals),
+                "ml_row_count": grouped_row_count,
                 "reason": "Numero de Venta ML está duplicado en el reporte de Odoo",
+                "package_details": package_details,
             })
             continue
 
         odoo_total = existing_records[0]
         if odoo_total is None:
-            special_records.append({
-                "category": "special",
+            non_comparable_records.append({
+                "category": "non_comparable",
                 "sale_number": sale_number,
                 "ml_total": format_money(ml_total),
                 "odoo_total": None,
-                "ml_row_count": len(row_totals),
+                "ml_row_count": grouped_row_count,
                 "reason": f"El Total de Odoo está vacío o no es numérico. Estado: {status_label}",
+                "package_details": package_details,
             })
         elif ml_total == odoo_total:
-            unchanged_count += 1
-        else:
-            special_records.append({
-                "category": "special",
+            matched_records.append({
+                "category": "matched",
                 "sale_number": sale_number,
                 "ml_total": format_money(ml_total),
                 "odoo_total": format_money(odoo_total),
-                "ml_row_count": len(row_totals),
+                "ml_row_count": grouped_row_count,
+                "reason": None,
+                "package_details": package_details,
+            })
+        else:
+            amount_mismatch_records.append({
+                "category": "amount_mismatch",
+                "sale_number": sale_number,
+                "ml_total": format_money(ml_total),
+                "odoo_total": format_money(odoo_total),
+                "ml_row_count": grouped_row_count,
                 "reason": f"El Total de Mercado Libre no coincide con el Total de Odoo. Estado: {status_label}",
+                "package_details": package_details,
+            })
+
+    odoo_only_records = []
+    for sale_number, existing_records in odoo_by_sale.items():
+        if sale_number in mercado_libre_by_sale:
+            continue
+        if len(existing_records) > 1:
+            non_comparable_records.append({
+                "category": "non_comparable",
+                "sale_number": sale_number,
+                "ml_total": None,
+                "odoo_total": None,
+                "ml_row_count": 0,
+                "reason": "Numero de Venta ML está duplicado en el reporte de Odoo",
+            })
+        elif existing_records[0] is None:
+            non_comparable_records.append({
+                "category": "non_comparable",
+                "sale_number": sale_number,
+                "ml_total": None,
+                "odoo_total": None,
+                "ml_row_count": 0,
+                "reason": "El Total de Odoo está vacío o no es numérico",
+            })
+        else:
+            odoo_only_records.append({
+                "category": "odoo_only",
+                "sale_number": sale_number,
+                "ml_total": None,
+                "odoo_total": format_money(existing_records[0]),
+                "ml_row_count": 0,
+                "reason": "No se encontró # de venta en el reporte de Mercado Libre",
             })
 
     summary = {
         "nuevas": len(new_records),
+        "coincidencias": len(matched_records),
+        "diferencias_importe": len(amount_mismatch_records),
+        "odoo_sin_ml": len(odoo_only_records),
         "casos_especiales": len(special_records),
+        "no_comparables": len(non_comparable_records),
         "pendientes_logisticos": len(pending_records),
-        "sin_cambios": unchanged_count,
+        "sin_cambios": len(matched_records),
         "odoo_sin_numero_ignorados": odoo_without_sale_number,
     }
-    return new_records + special_records + pending_records, summary
+    return (
+        new_records
+        + matched_records
+        + amount_mismatch_records
+        + odoo_only_records
+        + special_records
+        + non_comparable_records
+        + pending_records,
+        summary,
+    )

@@ -37,6 +37,10 @@ type ReconRun = {
     casos_especiales?: number;
     pendientes_logisticos?: number;
     sin_cambios?: number;
+    coincidencias?: number;
+    diferencias_importe?: number;
+    odoo_sin_ml?: number;
+    no_comparables?: number;
     odoo_sin_numero_ignorados?: number;
     por_revisar?: number;
   };
@@ -46,12 +50,21 @@ type ReconRun = {
 
 type ReconRunResult = {
   id: string;
-  category: "new" | "special" | "pending";
+  category: "new" | "matched" | "amount_mismatch" | "odoo_only" | "special" | "non_comparable" | "pending";
   sale_number: string | null;
   ml_total: string | null;
   odoo_total: string | null;
+  amount_difference: string | null;
   ml_row_count: number;
   reason: string | null;
+  package_details: PackageProduct[] | null;
+};
+
+type PackageProduct = {
+  sku: string | null;
+  title: string | null;
+  units: number | string | null;
+  suggested_unit_price: number | string | null;
 };
 
 type MarketplaceStatusAction = "unconfigured" | "cross" | "special" | "pending";
@@ -75,6 +88,14 @@ function marketplaceStatusAction(value: string): MarketplaceStatusAction | null 
   }
 }
 
+function marketplaceStatusRulesChanged(
+  current: MarketplaceStatusRule[],
+  saved: MarketplaceStatusRule[],
+): boolean {
+  if (current.length !== saved.length) return true;
+  const savedActions = new Map(saved.map((rule) => [rule.id, rule.action]));
+  return current.some((rule) => savedActions.get(rule.id) !== rule.action);
+}
 async function api(path: string, options: RequestInit = {}) {
   const token = localStorage.getItem("laitled_token");
   const response = await fetch(`${API}${path}`, {
@@ -124,6 +145,34 @@ function Login({ onLogin }: { onLogin: (user: User) => void }) {
   );
 }
 
+function PackageProducts({ details }: { details: PackageProduct[] | null }) {
+  if (!details?.length) return null;
+
+  return (
+    <div className="package-products">
+      <span className="package-badge">Paquete · {details.length} productos</span>
+      <details>
+        <summary>Ver productos</summary>
+        <ul>
+          {details.map((product, index) => {
+            const metadata = [
+              product.sku ? `SKU: ${product.sku}` : null,
+              product.units !== null && product.units !== undefined
+                ? `Unidades: ${product.units}`
+                : null,
+            ].filter(Boolean).join(" · ");
+            return (
+              <li key={`${product.sku ?? "producto"}-${index}`}>
+                <span>{product.title || product.sku || `Producto ${index + 1}`}</span>
+                <small>{metadata || "Sin SKU ni unidades"}</small>
+              </li>
+            );
+          })}
+        </ul>
+      </details>
+    </div>
+  );
+}
 function App() {
   const [user, setUser] = useState<User | null>(null);
   const [page, setPage] = useState("cruce");
@@ -145,24 +194,109 @@ function App() {
   const [selectedOdooBatch, setSelectedOdooBatch] = useState("");
   const [selectedRunId, setSelectedRunId] = useState("");
   const [runResults, setRunResults] = useState<ReconRunResult[]>([]);
+  const [selectedExportResultIds, setSelectedExportResultIds] = useState<string[]>([]);
   const [marketplaceStatusRules, setMarketplaceStatusRules] = useState<MarketplaceStatusRule[]>([]);
+  const [savedMarketplaceStatusRules, setSavedMarketplaceStatusRules] = useState<MarketplaceStatusRule[]>([]);
+  const [isSavingMarketplaceStatusRules, setIsSavingMarketplaceStatusRules] = useState(false);
   const [newResultsPage, setNewResultsPage] = useState(1);
   const [specialResultsPage, setSpecialResultsPage] = useState(1);
+  const [matchedResultsPage, setMatchedResultsPage] = useState(1);
+  const [mismatchResultsPage, setMismatchResultsPage] = useState(1);
+  const [odooOnlyResultsPage, setOdooOnlyResultsPage] = useState(1);
+  const [nonComparableResultsPage, setNonComparableResultsPage] = useState(1);
+  const [newSaleSearch, setNewSaleSearch] = useState("");
+  const [specialSaleSearch, setSpecialSaleSearch] = useState("");
+  const [matchedSaleSearch, setMatchedSaleSearch] = useState("");
+  const [mismatchSaleSearch, setMismatchSaleSearch] = useState("");
+  const [odooOnlySaleSearch, setOdooOnlySaleSearch] = useState("");
+  const [nonComparableSaleSearch, setNonComparableSaleSearch] = useState("");
+  const [pendingSaleSearch, setPendingSaleSearch] = useState("");
 
   const isAdmin = user?.permissions.includes("admin");
   const newRunResults = runResults.filter((result) => result.category === "new");
+  const selectedExportResultIdSet = new Set(selectedExportResultIds);
+  const selectedNewRunResults = newRunResults.filter((result) => selectedExportResultIdSet.has(result.id));
+  const allNewRunResultsSelected = newRunResults.length > 0
+    && selectedNewRunResults.length === newRunResults.length;
+  const matchedRunResults = runResults.filter((result) => result.category === "matched");
+  const mismatchRunResults = runResults.filter((result) => result.category === "amount_mismatch");
+  const odooOnlyRunResults = runResults.filter((result) => result.category === "odoo_only");
   const specialRunResults = runResults.filter((result) => result.category === "special");
+  const nonComparableRunResults = runResults.filter((result) => result.category === "non_comparable");
   const selectedRun = runs.find((run) => run.id === selectedRunId);
   const pageSize = 10;
+  const normalizedNewSaleSearch = newSaleSearch.trim();
+  const normalizedMatchedSaleSearch = matchedSaleSearch.trim();
+  const normalizedMismatchSaleSearch = mismatchSaleSearch.trim();
+  const normalizedOdooOnlySaleSearch = odooOnlySaleSearch.trim();
+  const normalizedSpecialSaleSearch = specialSaleSearch.trim();
+  const normalizedNonComparableSaleSearch = nonComparableSaleSearch.trim();
+  const normalizedPendingSaleSearch = pendingSaleSearch.trim();
+  const filteredNewRunResults = newRunResults.filter((result) =>
+    !normalizedNewSaleSearch || result.sale_number?.includes(normalizedNewSaleSearch)
+  );
+  const filteredSpecialRunResults = specialRunResults.filter((result) =>
+    !normalizedSpecialSaleSearch || result.sale_number?.includes(normalizedSpecialSaleSearch)
+  );
+  const filteredMatchedRunResults = matchedRunResults.filter((result) =>
+    !normalizedMatchedSaleSearch || result.sale_number?.includes(normalizedMatchedSaleSearch)
+  );
+  const filteredMismatchRunResults = mismatchRunResults.filter((result) =>
+    !normalizedMismatchSaleSearch || result.sale_number?.includes(normalizedMismatchSaleSearch)
+  );
+  const filteredOdooOnlyRunResults = odooOnlyRunResults.filter((result) =>
+    !normalizedOdooOnlySaleSearch || result.sale_number?.includes(normalizedOdooOnlySaleSearch)
+  );
+  const filteredNonComparableRunResults = nonComparableRunResults.filter((result) =>
+    !normalizedNonComparableSaleSearch || result.sale_number?.includes(normalizedNonComparableSaleSearch)
+  );
+  const pendingRunResults = runResults.filter((result) => result.category === "pending");
+  const filteredPendingRunResults = pendingRunResults.filter((result) =>
+    !normalizedPendingSaleSearch || result.sale_number?.includes(normalizedPendingSaleSearch)
+  );
+  const hasUnsavedMarketplaceStatusRules = marketplaceStatusRulesChanged(
+    marketplaceStatusRules,
+    savedMarketplaceStatusRules,
+  );
+  const unconfiguredMarketplaceStatusCount = marketplaceStatusRules.filter(
+    (rule) => rule.action === "unconfigured",
+  ).length;
+  const configuredMarketplaceStatusCount = marketplaceStatusRules.length - unconfiguredMarketplaceStatusCount;
+
+    if (nextPage === page) return;
+    if (page === "configuracion" && hasUnsavedMarketplaceStatusRules) {
+      setNavigationSaveError("");
+      setPendingNavigationPage(nextPage);
+      return;
+    }
+    setPage(nextPage);
+  }
+
+    setMarketplaceStatusRules(savedMarketplaceStatusRules);
+    setPendingNavigationPage(null);
+    setNavigationSaveError("");
+  }
+
+    const error = await saveMarketplaceStatusRules();
+    if (error) {
+      setNavigationSaveError(error);
+      return;
+    }
+    setPendingNavigationPage(null);
+    setNavigationSaveError("");
+  }
 
   async function load() {
     setMessage("");
+    setSelectedExportResultIds([]);
     try {
       if (page === "cruce") {
         setBatches(await api("/api/v1/batches"));
         setRuns(await api("/api/v1/runs"));
         if (isAdmin) {
-          setMarketplaceStatusRules(await api("/api/v1/configuration/marketplace-statuses"));
+          const rules = await api("/api/v1/configuration/marketplace-statuses");
+          setMarketplaceStatusRules(rules);
+          setSavedMarketplaceStatusRules(rules);
         }
       }
       if (page === "usuarios" && isAdmin) {
@@ -171,7 +305,9 @@ function App() {
       }
       if (page === "roles" && isAdmin) setRoles(await api("/api/v1/roles"));
       if (page === "configuracion" && isAdmin) {
-        setMarketplaceStatusRules(await api("/api/v1/configuration/marketplace-statuses"));
+        const rules = await api("/api/v1/configuration/marketplace-statuses");
+        setMarketplaceStatusRules(rules);
+        setSavedMarketplaceStatusRules(rules);
       }
     } catch (err) {
       setMessage((err as Error).message);
@@ -322,8 +458,20 @@ function App() {
       const results = await api(`/api/v1/runs/${createdRun.id}/results`);
       setSelectedRunId(createdRun.id);
       setRunResults(results);
+      setSelectedExportResultIds([]);
       setNewResultsPage(1);
       setSpecialResultsPage(1);
+      setMatchedResultsPage(1);
+      setMismatchResultsPage(1);
+      setOdooOnlyResultsPage(1);
+      setNonComparableResultsPage(1);
+      setNewSaleSearch("");
+      setSpecialSaleSearch("");
+      setMatchedSaleSearch("");
+      setMismatchSaleSearch("");
+      setOdooOnlySaleSearch("");
+      setNonComparableSaleSearch("");
+      setPendingSaleSearch("");
       await load();
       setRunNotice(`Corrida terminada. Número: ${createdRun.id.slice(0, 8)}.`);
     } catch (err) {
@@ -337,6 +485,14 @@ function App() {
     if (selectedRunId === runId) {
       setSelectedRunId("");
       setRunResults([]);
+      setSelectedExportResultIds([]);
+      setNewSaleSearch("");
+      setSpecialSaleSearch("");
+      setMatchedSaleSearch("");
+      setMismatchSaleSearch("");
+      setOdooOnlySaleSearch("");
+      setNonComparableSaleSearch("");
+      setPendingSaleSearch("");
       return;
     }
     setMessage("");
@@ -345,6 +501,17 @@ function App() {
       setSelectedRunId(runId);
       setNewResultsPage(1);
       setSpecialResultsPage(1);
+      setMatchedResultsPage(1);
+      setMismatchResultsPage(1);
+      setOdooOnlyResultsPage(1);
+      setNonComparableResultsPage(1);
+      setNewSaleSearch("");
+      setSpecialSaleSearch("");
+      setMatchedSaleSearch("");
+      setMismatchSaleSearch("");
+      setOdooOnlySaleSearch("");
+      setNonComparableSaleSearch("");
+      setPendingSaleSearch("");
     } catch (err) {
       setMessage((err as Error).message);
     }
@@ -359,6 +526,7 @@ function App() {
       if (selectedRunId === run.id) {
         setSelectedRunId("");
         setRunResults([]);
+        setSelectedExportResultIds([]);
       }
       setMessage("Corrida y resultados eliminados.");
     } catch (err) {
@@ -366,12 +534,30 @@ function App() {
     }
   }
 
-  async function exportRun(runId: string) {
+  function toggleAllExportResults() {
+    setSelectedExportResultIds(allNewRunResultsSelected ? [] : newRunResults.map((result) => result.id));
+  }
+
+  function toggleExportResult(resultId: string, selected: boolean) {
+    setSelectedExportResultIds((current) => {
+      if (selected) {
+        return current.includes(resultId) ? current : [...current, resultId];
+      }
+      return current.filter((id) => id !== resultId);
+    });
+  }
+
+  async function exportRun(runId: string, resultIds: string[]) {
     setMessage("");
     const token = localStorage.getItem("laitled_token");
     try {
       const response = await fetch(`${API}/api/v1/runs/${runId}/export`, {
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({ result_ids: resultIds }),
       });
       if (!response.ok) {
         const body = await response.json().catch(() => ({}));
@@ -388,22 +574,43 @@ function App() {
       link.click();
       link.remove();
       URL.revokeObjectURL(url);
-      setMessage("Exportación a Odoo descargada.");
+      setMessage(`Se exportaron ${resultIds.length} ventas seleccionadas a Odoo.`);
     } catch (err) {
       setMessage((err as Error).message);
     }
   }
 
-  async function saveMarketplaceStatusRules() {
+  async function saveMarketplaceStatusRules(): Promise<string | null> {
     setMessage("");
+    setIsSavingMarketplaceStatusRules(true);
     try {
       await api("/api/v1/configuration/marketplace-statuses", {
         method: "PUT",
         body: JSON.stringify({ rules: marketplaceStatusRules.map(({ id, action }) => ({ id, action })) }),
       });
-      setMessage("Configuración de estados guardada.");
+      setSavedMarketplaceStatusRules(marketplaceStatusRules);
     } catch (err) {
-      setMessage((err as Error).message);
+      const error = (err as Error).message;
+      setMessage(error);
+      setIsSavingMarketplaceStatusRules(false);
+      return error;
+    }
+    try {
+      const refreshedRules = await api("/api/v1/configuration/marketplace-statuses");
+      setMarketplaceStatusRules(refreshedRules);
+      setSavedMarketplaceStatusRules(refreshedRules);
+      const unconfiguredCount = refreshedRules.filter((rule: MarketplaceStatusRule) => rule.action === "unconfigured").length;
+      setMessage(
+        unconfiguredCount > 0
+          ? `Configuración guardada. Aún faltan ${unconfiguredCount} variantes de Estado por configurar.`
+          : "Todos los estados de Mercado Libre están configurados.",
+      );
+      return null;
+    } catch (err) {
+      setMessage(`La configuración se guardó, pero no se pudo actualizar el resumen: ${(err as Error).message}`);
+      return null;
+    } finally {
+      setIsSavingMarketplaceStatusRules(false);
     }
   }
 
@@ -526,30 +733,63 @@ function App() {
                 <h3>Resumen de la corrida</h3>
                 <div className="run-summary-cards">
                   <article className="run-summary-card">
-                    <strong>{newRunResults.length}</strong>
-                    <span>Registros nuevos</span>
+                    <strong>{selectedRun?.summary.coincidencias ?? selectedRun?.summary.sin_cambios ?? matchedRunResults.length}</strong>
+                    <span>Importes coincidentes</span>
                   </article>
                   <article className="run-summary-card">
-                    <strong>{specialRunResults.length}</strong>
-                    <span>Registros con problemas</span>
+                    <strong>{selectedRun?.summary.diferencias_importe ?? mismatchRunResults.length}</strong>
+                    <span>Diferencias de importe</span>
+                  </article>
+                  <article className="run-summary-card">
+                    <strong>{selectedRun?.summary.nuevas ?? newRunResults.length}</strong>
+                    <span>Solo en Mercado Libre</span>
+                  </article>
+                  <article className="run-summary-card">
+                    <strong>{selectedRun?.summary.odoo_sin_ml ?? odooOnlyRunResults.length}</strong>
+                    <span>Solo en Odoo</span>
+                  </article>
+                  <article className="run-summary-card">
+                    <strong>{selectedRun?.summary.casos_especiales ?? specialRunResults.length}</strong>
+                    <span>Estados especiales</span>
+                  </article>
+                  <article className="run-summary-card">
+                    <strong>{selectedRun?.summary.no_comparables ?? nonComparableRunResults.length}</strong>
+                    <span>No comparables</span>
+                  </article>
+                  <article className="run-summary-card">
+                    <strong>{selectedRun?.summary.pendientes_logisticos ?? pendingRunResults.length}</strong>
+                    <span>Pendientes logísticos</span>
+                  </article>
+                  <article className="run-summary-card">
+                    <strong>{selectedRun?.summary.odoo_sin_numero_ignorados ?? 0}</strong>
+                    <span>Odoo sin clave ignoradas</span>
                   </article>
                 </div>
-                {selectedRun && (
-                  <p className="run-summary-secondary">
-                    Pendientes logísticos: {selectedRun.summary.pendientes_logisticos ?? 0}
-                    {" · "}Sin cambios: {selectedRun.summary.sin_cambios ?? 0}
-                    {" · "}Odoo sin clave ignoradas: {selectedRun.summary.odoo_sin_numero_ignorados ?? 0}
-                  </p>
-                )}
-                <div className="section-heading">
+                <div className="section-heading export-section-heading">
                   <h3>Registros nuevos</h3>
-                  <button
-                    className="secondary"
-                    onClick={() => exportRun(selectedRunId)}
-                    disabled={newRunResults.length === 0}
-                  >
-                    Exportar ventas nuevas a Odoo
-                  </button>
+                  <div className="export-selection-controls">
+                    <span>{selectedNewRunResults.length} seleccionadas</span>
+                    <button
+                      className="secondary"
+                      onClick={toggleAllExportResults}
+                      disabled={newRunResults.length === 0}
+                    >
+                      {allNewRunResultsSelected ? "Quitar todas" : "Seleccionar todas"}
+                    </button>
+                    <button
+                      className="secondary"
+                      onClick={() => setSelectedExportResultIds([])}
+                      disabled={selectedNewRunResults.length === 0}
+                    >
+                      Limpiar selección
+                    </button>
+                    <button
+                      onClick={() => exportRun(selectedRunId, selectedNewRunResults.map((result) => result.id))}
+                      disabled={selectedNewRunResults.length === 0}
+                    >
+                      Exportar seleccionadas
+                    </button>
+                  </div>
                 </div>
                 {newRunResults.length === 0 ? (
                   <div className="empty-state">No se encontraron ventas nuevas.</div>
@@ -557,19 +797,189 @@ function App() {
                   <>
                     <div className="table-scroll">
                       <table>
-                        <thead><tr><th># de venta</th><th>Total Mercado Libre</th><th>Filas agrupadas</th></tr></thead>
-                        <tbody>{newRunResults.slice((newResultsPage - 1) * pageSize, newResultsPage * pageSize).map((result) => (
+                        <thead><tr>
+                          <th>Exportar</th>
+                          <th>
+                            <div className="sale-search">
+                              <span># de venta</span>
+                              <input
+                                type="search"
+                                value={newSaleSearch}
+                                onChange={(event) => { setNewSaleSearch(event.target.value); setNewResultsPage(1); }}
+                                placeholder="Buscar venta"
+                                aria-label="Buscar número de venta en registros nuevos"
+                              />
+                            </div>
+                          </th>
+                          <th>Total Mercado Libre</th>
+                          <th>Filas agrupadas</th>
+                        </tr></thead>
+                        <tbody>{filteredNewRunResults.length === 0 ? (
+                          <tr><td colSpan={4} className="empty-state">No hay coincidencias con el número de venta capturado.</td></tr>
+                        ) : filteredNewRunResults.slice((newResultsPage - 1) * pageSize, newResultsPage * pageSize).map((result) => (
                           <tr key={result.id}>
-                            <td>{result.sale_number}</td><td>{result.ml_total}</td><td>{result.ml_row_count}</td>
+                            <td>
+                              <input
+                                className="export-row-checkbox"
+                                type="checkbox"
+                                checked={selectedExportResultIdSet.has(result.id)}
+                                onChange={(event) => toggleExportResult(result.id, event.target.checked)}
+                                aria-label={`Seleccionar venta ${result.sale_number ?? ""} para exportar`}
+                              />
+                            </td>
+                            <td>{result.sale_number}<PackageProducts details={result.package_details} /></td>
+                            <td>{result.ml_total}</td><td>{result.ml_row_count}</td>
                           </tr>
                         ))}</tbody>
                       </table>
                     </div>
                     <Pagination
-                      itemCount={newRunResults.length}
+                      itemCount={filteredNewRunResults.length}
                       page={newResultsPage}
                       pageSize={pageSize}
                       onPageChange={setNewResultsPage}
+                    />
+                  </>
+                )}
+                <h3>Coincidencias exactas</h3>
+                {matchedRunResults.length === 0 ? (
+                  <div className="empty-state">
+                    {selectedRun?.summary.sin_cambios
+                      ? "Esta corrida anterior solo conserva el total de coincidencias; ejecuta una nueva para consultar su detalle."
+                      : "No se encontraron ventas con el mismo importe en ambos reportes."}
+                  </div>
+                ) : (
+                  <>
+                    <div className="table-scroll">
+                      <table>
+                        <thead><tr>
+                          <th>
+                            <div className="sale-search">
+                              <span># de venta</span>
+                              <input
+                                type="search"
+                                value={matchedSaleSearch}
+                                onChange={(event) => { setMatchedSaleSearch(event.target.value); setMatchedResultsPage(1); }}
+                                placeholder="Buscar venta"
+                                aria-label="Buscar número de venta en coincidencias exactas"
+                              />
+                            </div>
+                          </th>
+                          <th>Total Mercado Libre</th>
+                          <th>Total Odoo</th>
+                          <th>Filas agrupadas</th>
+                        </tr></thead>
+                        <tbody>{filteredMatchedRunResults.length === 0 ? (
+                          <tr><td colSpan={4} className="empty-state">No hay coincidencias con el número de venta capturado.</td></tr>
+                        ) : filteredMatchedRunResults.slice((matchedResultsPage - 1) * pageSize, matchedResultsPage * pageSize).map((result) => (
+                          <tr key={result.id}>
+                            <td>{result.sale_number}<PackageProducts details={result.package_details} /></td>
+                            <td>{result.ml_total}</td>
+                            <td>{result.odoo_total}</td>
+                            <td>{result.ml_row_count}</td>
+                          </tr>
+                        ))}</tbody>
+                      </table>
+                    </div>
+                    <Pagination
+                      itemCount={filteredMatchedRunResults.length}
+                      page={matchedResultsPage}
+                      pageSize={pageSize}
+                      onPageChange={setMatchedResultsPage}
+                    />
+                  </>
+                )}
+                <h3>Diferencias de importe</h3>
+                {mismatchRunResults.length === 0 ? (
+                  <div className="empty-state">No se encontraron diferencias de importe.</div>
+                ) : (
+                  <>
+                    <div className="table-scroll">
+                      <table>
+                        <thead><tr>
+                          <th>
+                            <div className="sale-search">
+                              <span># de venta</span>
+                              <input
+                                type="search"
+                                value={mismatchSaleSearch}
+                                onChange={(event) => { setMismatchSaleSearch(event.target.value); setMismatchResultsPage(1); }}
+                                placeholder="Buscar venta"
+                                aria-label="Buscar número de venta en diferencias de importe"
+                              />
+                            </div>
+                          </th>
+                          <th>Total Mercado Libre</th>
+                          <th>Total Odoo</th>
+                          <th>Diferencia (ML − Odoo)</th>
+                          <th>Filas agrupadas</th>
+                        </tr></thead>
+                        <tbody>{filteredMismatchRunResults.length === 0 ? (
+                          <tr><td colSpan={5} className="empty-state">No hay coincidencias con el número de venta capturado.</td></tr>
+                        ) : filteredMismatchRunResults.slice((mismatchResultsPage - 1) * pageSize, mismatchResultsPage * pageSize).map((result) => (
+                          <tr key={result.id}>
+                            <td>{result.sale_number}<PackageProducts details={result.package_details} /></td>
+                            <td>{result.ml_total}</td>
+                            <td>{result.odoo_total}</td>
+                            <td>{result.amount_difference}</td>
+                            <td>{result.ml_row_count}</td>
+                          </tr>
+                        ))}</tbody>
+                      </table>
+                    </div>
+                    <Pagination
+                      itemCount={filteredMismatchRunResults.length}
+                      page={mismatchResultsPage}
+                      pageSize={pageSize}
+                      onPageChange={setMismatchResultsPage}
+                    />
+                  </>
+                )}
+                <h3>Ventas solo en Odoo</h3>
+                {odooOnlyRunResults.length === 0 ? (
+                  <div className="empty-state">
+                    {selectedRun?.summary.odoo_sin_ml === undefined
+                      ? "Esta corrida anterior no guardó las ventas exclusivas de Odoo. Ejecuta una nueva corrida para consultar ese detalle."
+                      : "No se encontraron ventas exclusivas del reporte de Odoo."}
+                  </div>
+                ) : (
+                  <>
+                    <div className="table-scroll">
+                      <table>
+                        <thead><tr>
+                          <th>
+                            <div className="sale-search">
+                              <span>Número de venta</span>
+                              <input
+                                type="search"
+                                value={odooOnlySaleSearch}
+                                onChange={(event) => { setOdooOnlySaleSearch(event.target.value); setOdooOnlyResultsPage(1); }}
+                                placeholder="Buscar venta"
+                                aria-label="Buscar número de venta solo en Odoo"
+                              />
+                            </div>
+                          </th>
+                          <th>Total Mercado Libre</th>
+                          <th>Total Odoo</th>
+                          <th>Detalle</th>
+                        </tr></thead>
+                        <tbody>{filteredOdooOnlyRunResults.length === 0 ? (
+                          <tr><td colSpan={4} className="empty-state">No hay coincidencias con el número de venta capturado.</td></tr>
+                        ) : filteredOdooOnlyRunResults.slice((odooOnlyResultsPage - 1) * pageSize, odooOnlyResultsPage * pageSize).map((result) => (
+                          <tr key={result.id}>
+                            <td>{result.sale_number}</td>
+                            <td>No encontrado</td>
+                            <td>{result.odoo_total}</td>
+                            <td>{result.reason}</td>
+                          </tr>
+                        ))}</tbody>
+                      </table>
+                    </div>
+                    <Pagination
+                      itemCount={filteredOdooOnlyRunResults.length}
+                      page={odooOnlyResultsPage}
+                      pageSize={pageSize}
+                      onPageChange={setOdooOnlyResultsPage}
                     />
                   </>
                 )}
@@ -580,10 +990,29 @@ function App() {
                   <>
                     <div className="table-scroll">
                       <table>
-                        <thead><tr><th># de venta</th><th>Total Mercado Libre</th><th>Total Odoo</th><th>Filas agrupadas</th><th>Motivo</th></tr></thead>
-                        <tbody>{specialRunResults.slice((specialResultsPage - 1) * pageSize, specialResultsPage * pageSize).map((result) => (
+                        <thead><tr>
+                          <th>
+                            <div className="sale-search">
+                              <span># de venta</span>
+                              <input
+                                type="search"
+                                value={specialSaleSearch}
+                                onChange={(event) => { setSpecialSaleSearch(event.target.value); setSpecialResultsPage(1); }}
+                                placeholder="Buscar venta"
+                                aria-label="Buscar número de venta en casos especiales"
+                              />
+                            </div>
+                          </th>
+                          <th>Total Mercado Libre</th>
+                          <th>Total Odoo</th>
+                          <th>Filas agrupadas</th>
+                          <th>Motivo</th>
+                        </tr></thead>
+                        <tbody>{filteredSpecialRunResults.length === 0 ? (
+                          <tr><td colSpan={5} className="empty-state">No hay coincidencias con el número de venta capturado.</td></tr>
+                        ) : filteredSpecialRunResults.slice((specialResultsPage - 1) * pageSize, specialResultsPage * pageSize).map((result) => (
                           <tr key={result.id}>
-                            <td>{result.sale_number ?? "Sin número"}</td>
+                            <td>{result.sale_number ?? "Sin número"}<PackageProducts details={result.package_details} /></td>
                             <td>{result.ml_total ?? "No disponible"}</td>
                             <td>{result.odoo_total ?? "No disponible"}</td>
                             <td>{result.ml_row_count}</td>
@@ -593,23 +1022,87 @@ function App() {
                       </table>
                     </div>
                     <Pagination
-                      itemCount={specialRunResults.length}
+                      itemCount={filteredSpecialRunResults.length}
                       page={specialResultsPage}
                       pageSize={pageSize}
                       onPageChange={setSpecialResultsPage}
                     />
                   </>
                 )}
+                <h3>No comparables</h3>
+                {nonComparableRunResults.length === 0 ? (
+                  <div className="empty-state">No se encontraron registros que impidan una comparación válida.</div>
+                ) : (
+                  <>
+                    <div className="table-scroll">
+                      <table>
+                        <thead><tr>
+                          <th>
+                            <div className="sale-search">
+                              <span># de venta</span>
+                              <input
+                                type="search"
+                                value={nonComparableSaleSearch}
+                                onChange={(event) => { setNonComparableSaleSearch(event.target.value); setNonComparableResultsPage(1); }}
+                                placeholder="Buscar venta"
+                                aria-label="Buscar número de venta en registros no comparables"
+                              />
+                            </div>
+                          </th>
+                          <th>Total Mercado Libre</th>
+                          <th>Total Odoo</th>
+                          <th>Filas agrupadas</th>
+                          <th>Motivo</th>
+                        </tr></thead>
+                        <tbody>{filteredNonComparableRunResults.length === 0 ? (
+                          <tr><td colSpan={5} className="empty-state">No hay coincidencias con el número de venta capturado.</td></tr>
+                        ) : filteredNonComparableRunResults.slice((nonComparableResultsPage - 1) * pageSize, nonComparableResultsPage * pageSize).map((result) => (
+                          <tr key={result.id}>
+                            <td>{result.sale_number ?? "Sin número"}<PackageProducts details={result.package_details} /></td>
+                            <td>{result.ml_total ?? "No disponible"}</td>
+                            <td>{result.odoo_total ?? "No disponible"}</td>
+                            <td>{result.ml_row_count}</td>
+                            <td>{result.reason}</td>
+                          </tr>
+                        ))}</tbody>
+                      </table>
+                    </div>
+                    <Pagination
+                      itemCount={filteredNonComparableRunResults.length}
+                      page={nonComparableResultsPage}
+                      pageSize={pageSize}
+                      onPageChange={setNonComparableResultsPage}
+                    />
+                  </>
+                )}
                 <h3>Pendientes logísticos</h3>
-                {runResults.filter((result) => result.category === "pending").length === 0 ? (
+                {pendingRunResults.length === 0 ? (
                   <div className="empty-state">No se encontraron pendientes logísticos.</div>
                 ) : (
                   <div className="table-scroll">
                     <table>
-                      <thead><tr><th># de venta</th><th>Total Mercado Libre</th><th>Filas agrupadas</th><th>Motivo</th></tr></thead>
-                      <tbody>{runResults.filter((result) => result.category === "pending").map((result) => (
+                      <thead><tr>
+                        <th>
+                          <div className="sale-search">
+                            <span># de venta</span>
+                            <input
+                              type="search"
+                              value={pendingSaleSearch}
+                              onChange={(event) => setPendingSaleSearch(event.target.value)}
+                              placeholder="Buscar venta"
+                              aria-label="Buscar número de venta en pendientes logísticos"
+                            />
+                          </div>
+                        </th>
+                        <th>Total Mercado Libre</th>
+                        <th>Filas agrupadas</th>
+                        <th>Motivo</th>
+                      </tr></thead>
+                      <tbody>{filteredPendingRunResults.length === 0 ? (
+                        <tr><td colSpan={4} className="empty-state">No hay coincidencias con el número de venta capturado.</td></tr>
+                      ) : filteredPendingRunResults.map((result) => (
                         <tr key={result.id}>
-                          <td>{result.sale_number ?? "Sin número"}</td>
+                          <td>{result.sale_number ?? "Sin número"}<PackageProducts details={result.package_details} /></td>
                           <td>{result.ml_total ?? "No disponible"}</td>
                           <td>{result.ml_row_count}</td>
                           <td>{result.reason}</td>
@@ -630,7 +1123,12 @@ function App() {
                 <h1>Configuración</h1>
                 <p className="section-description">Define cómo se tratará cada variante detectada en la columna Estado de Mercado Libre.</p>
               </div>
-              <button onClick={saveMarketplaceStatusRules} disabled={marketplaceStatusRules.length === 0}>Guardar configuración</button>
+              <button
+                onClick={() => { void saveMarketplaceStatusRules(); }}
+                disabled={marketplaceStatusRules.length === 0 || isSavingMarketplaceStatusRules}
+              >
+                {isSavingMarketplaceStatusRules ? "Guardando..." : "Guardar configuración"}
+              </button>
             </div>
             <div className="alert">
               Los estados nuevos quedan sin configurar y detienen el cruce hasta que se les asigne una acción.
@@ -639,36 +1137,52 @@ function App() {
             {marketplaceStatusRules.length === 0 ? (
               <div className="empty-state">No se han detectado variantes. Carga un reporte validado de Mercado Libre para descubrirlas.</div>
             ) : (
-              <div className="table-scroll">
-                <table>
-                  <thead><tr><th>Estado de Mercado Libre</th><th>Filas encontradas</th><th>Acción en el cruce</th></tr></thead>
-                  <tbody>{marketplaceStatusRules.map((rule) => (
-                    <tr key={rule.id}>
-                      <td>{rule.status_value || "(Estado vacío)"}</td>
-                      <td>{rule.row_count}</td>
-                      <td>
-                        <select
-                          className={rule.action === "unconfigured" ? "select-unconfigured" : ""}
-                          value={rule.action}
-                          onChange={(event) => {
-                            const action = marketplaceStatusAction(event.target.value);
-                            if (action) {
-                              setMarketplaceStatusRules((current) => current.map((item) =>
-                                item.id === rule.id ? { ...item, action } : item
-                              ));
-                            }
-                          }}
-                        >
-                          <option value="unconfigured">Sin configurar</option>
-                          <option value="cross">Validar cruce</option>
-                          <option value="special">Caso especial</option>
-                          <option value="pending">Pendiente logístico</option>
-                        </select>
-                      </td>
-                    </tr>
-                  ))}</tbody>
-                </table>
-              </div>
+              <>
+                <div className="run-summary-cards">
+                  <article className="run-summary-card">
+                    <strong>{marketplaceStatusRules.length}</strong>
+                    <span>Variantes de Estado</span>
+                  </article>
+                  <article className="run-summary-card">
+                    <strong>{configuredMarketplaceStatusCount}</strong>
+                    <span>Configuradas</span>
+                  </article>
+                  <article className="run-summary-card">
+                    <strong>{unconfiguredMarketplaceStatusCount}</strong>
+                    <span>Por configurar</span>
+                  </article>
+                </div>
+                <div className="table-scroll">
+                  <table>
+                    <thead><tr><th>Estado de Mercado Libre</th><th>Filas encontradas</th><th>Acción en el cruce</th></tr></thead>
+                    <tbody>{marketplaceStatusRules.map((rule) => (
+                      <tr key={rule.id}>
+                        <td>{rule.status_value || "(Estado vacío)"}</td>
+                        <td>{rule.row_count}</td>
+                        <td>
+                          <select
+                            className={rule.action === "unconfigured" ? "select-unconfigured" : ""}
+                            value={rule.action}
+                            onChange={(event) => {
+                              const action = marketplaceStatusAction(event.target.value);
+                              if (action) {
+                                setMarketplaceStatusRules((current) => current.map((item) =>
+                                  item.id === rule.id ? { ...item, action } : item
+                                ));
+                              }
+                            }}
+                          >
+                            <option value="unconfigured">Sin configurar</option>
+                            <option value="cross">Validar cruce</option>
+                            <option value="special">Caso especial</option>
+                            <option value="pending">Pendiente logístico</option>
+                          </select>
+                        </td>
+                      </tr>
+                    ))}</tbody>
+                  </table>
+                </div>
+              </>
             )}
           </section>
         )}
@@ -730,6 +1244,20 @@ function App() {
           </section>
         )}
       </main>
+        <div
+          className="modal-backdrop"
+          role="presentation"
+          onMouseDown={(event) => event.target === event.currentTarget && !isSavingMarketplaceStatusRules && setPendingNavigationPage(null)}
+        >
+          <div className="modal" role="dialog" aria-modal="true" aria-labelledby="unsaved-config-title">
+            <h2 id="unsaved-config-title">Cambios sin guardar</h2>
+            <p>La configuración de estados tiene cambios pendientes. ¿Deseas guardarlos antes de cambiar de módulo?</p>
+            <div className="modal-actions">
+              <button type="button" className="secondary" onClick={() => { setPendingNavigationPage(null); setNavigationSaveError(""); }} disabled={isSavingMarketplaceStatusRules}>Seguir editando</button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

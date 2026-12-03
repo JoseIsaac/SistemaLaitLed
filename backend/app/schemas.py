@@ -1,6 +1,7 @@
 from typing import Literal
 
 from pydantic import BaseModel
+from pydantic import Field
 
 
 class LoginRequest(BaseModel):
@@ -46,3 +47,7 @@ class MercadoLibreStatusRuleUpdate(BaseModel):
 
 class MercadoLibreStatusRulesUpdate(BaseModel):
     rules: list[MercadoLibreStatusRuleUpdate]
+
+
+class RunExportRequest(BaseModel):
+    result_ids: list[str] = Field(min_length=1)
