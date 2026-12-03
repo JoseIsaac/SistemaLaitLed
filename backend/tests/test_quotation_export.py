@@ -57,20 +57,29 @@ class QuotationExportTests(unittest.TestCase):
         self.assertEqual(sheet["F2"].value, "SKU-ONE")
         self.assertEqual(sheet["G2"].value, 2)
         self.assertEqual(sheet["H2"].value, 70)
-        self.assertEqual(sheet["K2"].value, "SKU-ONE / SHIP-1")
-        self.assertEqual(sheet["M2"].value, "200001")
+        self.assertEqual(sheet["J2"].value, "Sitio web")
+        self.assertEqual(sheet["K2"].value, "ML Full")
+        self.assertEqual(sheet["L2"].value, "Gastos en general")
+        self.assertEqual(sheet["M2"].value, "MercadoLibre")
+        self.assertEqual(sheet["N2"].value, "SKU-ONE / SHIP-1")
+        self.assertEqual(sheet["P2"].value, "200001")
 
         self.assertEqual(sheet["F3"].value, "SKU-A")
         self.assertEqual(sheet["G3"].value, 1)
         self.assertEqual(sheet["H3"].value, 25.5)
-        self.assertEqual(sheet["K3"].value, "SKU-PACK / SHIP-2")
-        self.assertEqual(sheet["M3"].value, "200002")
+        self.assertEqual(sheet["J3"].value, "Sitio web")
+        self.assertEqual(sheet["K3"].value, "ML Full")
+        self.assertEqual(sheet["L3"].value, "Gastos en general")
+        self.assertEqual(sheet["M3"].value, "MercadoLibre")
+        self.assertEqual(sheet["N3"].value, "SKU-PACK / SHIP-2")
+        self.assertEqual(sheet["P3"].value, "200002")
         self.assertEqual(sheet["F4"].value, "SKU-B")
         self.assertEqual(sheet["G4"].value, 2)
         self.assertEqual(sheet["H4"].value, 30)
         self.assertIsNone(sheet["B4"].value)
+        self.assertIsNone(sheet["J4"].value)
         self.assertIsNone(sheet["K4"].value)
-        self.assertIsNone(sheet["M4"].value)
+        self.assertIsNone(sheet["P4"].value)
 
     def test_preserves_empty_sku_side_when_package_has_only_shipment_id(self):
         workbook = build_quotations_workbook([
@@ -85,7 +94,11 @@ class QuotationExportTests(unittest.TestCase):
             ),
         ])
 
-        self.assertEqual(workbook["Quotations"]["K2"].value, " / SHIP-3")
+        self.assertEqual(workbook["Quotations"]["N2"].value, " / SHIP-3")
+        self.assertEqual(workbook["Quotations"]["J2"].value, "Sitio web")
+        self.assertEqual(workbook["Quotations"]["K2"].value, "ML Full")
+        self.assertEqual(workbook["Quotations"]["L2"].value, "Gastos en general")
+        self.assertEqual(workbook["Quotations"]["M2"].value, "MercadoLibre")
 
     def test_omits_separator_when_shipment_id_is_missing(self):
         workbook = build_quotations_workbook([
@@ -100,7 +113,11 @@ class QuotationExportTests(unittest.TestCase):
             ),
         ])
 
-        self.assertEqual(workbook["Quotations"]["K2"].value, "SKU-5")
+        self.assertEqual(workbook["Quotations"]["N2"].value, "SKU-5")
+        self.assertEqual(workbook["Quotations"]["J2"].value, "Sitio web")
+        self.assertEqual(workbook["Quotations"]["K2"].value, "ML Full")
+        self.assertEqual(workbook["Quotations"]["L2"].value, "Gastos en general")
+        self.assertEqual(workbook["Quotations"]["M2"].value, "MercadoLibre")
 
     def test_rejects_results_without_persisted_product_details(self):
         with self.assertRaises(HTTPException) as error:

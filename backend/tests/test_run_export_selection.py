@@ -83,8 +83,12 @@ class RunExportSelectionTests(unittest.TestCase):
         sheet = workbook["Quotations"]
 
         self.assertEqual(sheet.max_row, 2)
-        self.assertEqual(sheet["M2"].value, "200002")
+        self.assertEqual(sheet["P2"].value, "200002")
         self.assertEqual(sheet["F2"].value, "SKU-2")
+        self.assertEqual(sheet["J2"].value, "Sitio web")
+        self.assertEqual(sheet["K2"].value, "ML Full")
+        self.assertEqual(sheet["L2"].value, "Gastos en general")
+        self.assertEqual(sheet["M2"].value, "MercadoLibre")
 
     def test_rejects_ids_that_are_not_new_results_in_this_run(self):
         with self.assertRaises(HTTPException) as error:

@@ -1,24 +1,28 @@
 :root { font-family: Inter, system-ui, sans-serif; color: #172033; background: #f4f6fa; }
 * { box-sizing: border-box; }
 body { margin: 0; }
-.login-page { min-height: 100vh; display: grid; place-items: center; background: linear-gradient(135deg, #edf3ff, #f8fafc); }
+.login-page { min-height: 100vh; display: grid; place-items: center; padding: 24px; background: linear-gradient(110deg, #101828a8, #10182833), url("/images/LED-Iluminacion-Ventajas-y-Tipos-para-Tu-Hogar-y-Negocio.webp") center / cover no-repeat; }
 .login-card { width: min(380px, calc(100% - 32px)); background: white; padding: 32px; border-radius: 16px; box-shadow: 0 16px 48px #1d355733; display: grid; gap: 16px; }
-.brand { color: #3155b7; font-size: 20px; font-weight: 800; letter-spacing: 1px; }
+.login-help { margin: 0; color: #647084; font-size: 14px; line-height: 1.5; }
+.login-card .text-button { padding: 4px; background: transparent; color: #3155b7; text-decoration: underline; }
+.brand-logo { display: block; object-fit: contain; }
+.login-logo { width: min(240px, 100%); max-height: 136px; justify-self: center; }
+.sidebar-logo { width: 100%; max-height: 112px; margin: 4px 0 32px; padding: 8px; background: white; border-radius: 10px; }
+.app-header-logo { width: 154px; height: 60px; flex: 0 0 auto; object-fit: contain; }
 h1, h2 { margin: 0; }
 label { display: grid; gap: 8px; font-weight: 600; }
 input { width: 100%; border: 1px solid #ccd3df; border-radius: 8px; padding: 11px 12px; font: inherit; }
 button { border: 0; border-radius: 8px; background: #3155b7; color: white; padding: 11px 14px; font-weight: 700; cursor: pointer; }
 .app { height: 100vh; min-height: 0; overflow: hidden; display: grid; grid-template-columns: 240px minmax(0, 1fr); }
 aside { position: sticky; top: 0; height: 100vh; min-height: 0; overflow-y: auto; background: #182238; color: white; padding: 24px 16px; display: flex; flex-direction: column; }
-aside .brand { color: white; margin: 4px 8px 32px; }
 nav { display: grid; gap: 6px; }
 nav button { background: transparent; text-align: left; color: #cbd5e1; }
 nav button.active { background: #3155b7; color: white; }
 .logout { margin-top: auto; background: #30405e; }
 main { min-width: 0; min-height: 0; height: 100vh; overflow-y: auto; overscroll-behavior: contain; }
-header { position: sticky; top: 0; z-index: 5; height: 72px; background: white; border-bottom: 1px solid #e5e9f0; display: flex; align-items: center; justify-content: flex-end; padding: 0 32px; }
-header div { display: grid; text-align: right; }
-header span { color: #758096; font-size: 13px; }
+header { position: sticky; top: 0; z-index: 5; height: 72px; background: white; border-bottom: 1px solid #e5e9f0; display: flex; align-items: center; justify-content: space-between; padding: 0 32px; }
+.header-user { display: grid; text-align: right; }
+.header-user span { color: #758096; font-size: 13px; }
 section { padding: 32px; }
 .cards { display: grid; grid-template-columns: repeat(2, minmax(220px, 1fr)); gap: 16px; margin: 24px 0 32px; }
 .upload-card { min-height: 150px; border: 2px dashed #b9c6e0; background: white; border-radius: 12px; padding: 24px; align-content: center; cursor: pointer; }
@@ -42,6 +46,7 @@ th { background: #f8fafc; }
 .status.inactive { background: #fee2e2; color: #991b1b; }
 .modal-backdrop { position: fixed; inset: 0; z-index: 10; display: grid; place-items: center; background: #10182880; padding: 20px; }
 .modal { width: min(480px, 100%); max-height: calc(100vh - 40px); overflow: auto; display: grid; gap: 16px; background: white; border-radius: 12px; padding: 24px; box-shadow: 0 20px 60px #10182866; }
+.modal .alert { margin: 0; }
 .modal fieldset { border: 1px solid #ccd3df; border-radius: 8px; display: grid; gap: 8px; }
 .modal .check { display: flex; grid-template-columns: none; align-items: center; gap: 8px; font-weight: 500; }
 .modal .check input { width: auto; }
@@ -81,19 +86,76 @@ button:disabled { background: #aab4c5; cursor: not-allowed; }
 .pagination button { padding: 8px 12px; }
 .section-description { margin: 8px 0 0; color: #647084; }
 .select-unconfigured { border-color: #e6a700; background: #fff8df; color: #805500; font-weight: 700; }
+.role-permission-card { margin-top: 20px; padding: 20px; background: white; border: 1px solid #e5e9f0; border-radius: 12px; }
+.role-permission-card .section-heading { margin-bottom: 16px; }
+.role-permission-card .section-heading button { width: auto; }
+.role-module-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; }
+.role-module { min-width: 0; padding: 16px; border: 1px solid #ccd3df; border-radius: 8px; }
+.role-module legend { padding: 0 6px; font-weight: 700; }
+.role-module-actions { display: grid; gap: 10px; }
+.role-module-actions .check { display: flex; align-items: center; gap: 8px; font-weight: 500; }
+.role-module-actions .check input { width: auto; margin: 0; }
+.role-specific-permissions { margin-top: 16px; padding-top: 12px; border-top: 1px solid #e5e9f0; }
+.role-specific-permissions summary { color: #3155b7; cursor: pointer; font-weight: 600; }
+.role-specific-permissions .role-module-actions { margin-top: 12px; }
+.references-page { display: grid; gap: 20px; }
+.reference-tabs { display: flex; flex-wrap: wrap; gap: 8px; border-bottom: 1px solid #e5e9f0; }
+.reference-tabs button { background: transparent; color: #526078; border-radius: 8px 8px 0 0; }
+.reference-tabs button.active { background: #3155b7; color: white; }
+.reference-filters { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; }
+.reference-panel, .reference-hint { padding: 20px; background: white; border: 1px solid #e5e9f0; border-radius: 12px; }
+.reference-hint { color: #294b8f; background: #edf3ff; }
+.reference-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.reference-form-grid textarea, .reference-form-grid input, .reference-form-grid select,
+.reference-correction input, .reference-correction select {
   width: 100%; border: 1px solid #ccd3df; border-radius: 8px; padding: 11px 12px; font: inherit; background: white;
 }
+.reference-wide { grid-column: 1 / -1; }
+.reference-config { display: grid; gap: 18px; }
+.reference-modal { width: min(900px, 100%); }
+.reference-table { min-width: 900px; }
+.reference-actions { flex-wrap: wrap; min-width: 180px; }
+.reference-status.pendiente { background: #fef3c7; color: #92400e; }
+.reference-status.pagado { background: #dcfce7; color: #166534; }
+.reference-status.en_proceso_embalaje { background: #dbeafe; color: #1e40af; }
+.reference-status.enviado { background: #e0e7ff; color: #3730a3; }
+.reference-status.cancelado { background: #fee2e2; color: #991b1b; }
+.reference-detail { width: min(760px, 100%); }
+.reference-details { display: grid; grid-template-columns: minmax(130px, .7fr) minmax(0, 1.5fr); gap: 8px 16px; margin: 0; }
+.reference-details dt { color: #647084; font-weight: 700; }
+.reference-details dd { margin: 0; overflow-wrap: anywhere; }
+.reference-timeline { display: grid; gap: 12px; padding-left: 24px; }
+.reference-timeline li { display: grid; gap: 3px; }
+.reference-timeline span, .reference-timeline small { color: #647084; }
+.reference-proofs, .reference-correction { display: grid; gap: 10px; padding-top: 12px; border-top: 1px solid #e5e9f0; }
+.reference-proofs h3, .reference-detail h3 { margin: 0; }
+.file-button { display: inline-flex; width: fit-content; position: relative; overflow: hidden; padding: 10px 12px; border-radius: 8px; cursor: pointer; }
+.file-button input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+.reference-ticket-modal { width: min(600px, 100%); }
+.reference-ticket-print { padding: 12px; }
+.reference-ticket-print h2 { margin: 12px 0; }
+.reference-ticket-print > p:last-child { margin-top: 24px; color: #647084; }
+.ticket-code { padding: 16px; border: 1px dashed #647084; text-align: center; font: 800 24px ui-monospace, monospace; letter-spacing: 1px; }
 @media print {
   body * { visibility: hidden !important; }
+  .reference-ticket-print, .reference-ticket-print * { visibility: visible !important; }
+  .reference-ticket-print { position: absolute; inset: 0; width: 100%; padding: 24px; color: #111827; }
   .no-print, .modal-actions { display: none !important; }
 }
 @media (max-width: 700px) {
   .app { height: auto; min-height: 100vh; overflow: visible; grid-template-columns: 1fr; }
   aside { position: static; height: auto; min-height: auto; overflow: visible; }
   main { height: auto; overflow: visible; }
+  header { padding: 0 16px; }
+  .app-header-logo { width: 124px; height: 52px; }
   .cards { grid-template-columns: 1fr; }
   .run-fields { grid-template-columns: 1fr; }
   .run-summary-cards { grid-template-columns: 1fr; }
   .pagination { align-items: flex-start; flex-direction: column; }
   .pagination > div { width: 100%; justify-content: space-between; gap: 6px; }
+  .reference-filters, .reference-form-grid { grid-template-columns: 1fr; }
+  .reference-wide { grid-column: auto; }
+  .reference-details { grid-template-columns: 1fr; gap: 4px; }
+  .reference-details dd { margin-bottom: 8px; }
+  .reference-tabs { display: flex; }
 }

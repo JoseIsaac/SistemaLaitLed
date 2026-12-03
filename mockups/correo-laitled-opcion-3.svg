@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="1380" viewBox="0 0 1200 1380" role="img" aria-labelledby="title description">
+  <title id="title">Vista previa del correo LAITLED, opción 3</title>
+  <desc id="description">Diseño minimalista profesional para correos de acceso y restablecimiento de contraseña.</desc>
+  <defs>
+    <filter id="shadow" x="-10%" y="-10%" width="120%" height="130%">
+      <feDropShadow dx="0" dy="14" stdDeviation="18" flood-color="#17324d" flood-opacity=".12"/>
+    </filter>
+  </defs>
+  <rect width="1200" height="1380" fill="#eef2f5"/>
+  <text x="100" y="76" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="700" letter-spacing="2.2" fill="#64748b">VISTA PREVIA · CORREO DE ACCESO LAITLED</text>
+  <text x="100" y="112" font-family="Arial, Helvetica, sans-serif" font-size="18" fill="#536579">Asunto: Tu acceso a LAITLED está listo</text>
+
+  <g filter="url(#shadow)">
+    <rect x="100" y="150" width="1000" height="1110" rx="24" fill="#ffffff"/>
+    <path d="M124 150h952a24 24 0 0 1 24 24v218H100V174a24 24 0 0 1 24-24z" fill="#153653"/>
+  </g>
+
+  <rect x="150" y="190" width="260" height="148" rx="12" fill="#ffffff"/>
+  <image href="laitled-logo.png" x="160" y="199" width="240" height="130" preserveAspectRatio="xMidYMid meet"/>
+  <text x="460" y="227" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" letter-spacing="2" fill="#a9c5d9">ACCESO SEGURO</text>
+  <text x="460" y="270" font-family="Arial, Helvetica, sans-serif" font-size="30" font-weight="700" fill="#ffffff">Sistema LAITLED</text>
+  <text x="460" y="304" font-family="Arial, Helvetica, sans-serif" font-size="18" fill="#d2e0ea">Información de tu cuenta</text>
+  <rect x="460" y="326" width="86" height="5" rx="2.5" fill="#9cc51b"/>
+  <rect x="546" y="326" width="42" height="5" rx="2.5" fill="#f3a517"/>
+
+  <text x="160" y="435" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="700" letter-spacing="1.8" fill="#7a8b99">BIENVENIDA A LAITLED</text>
+  <text x="160" y="493" font-family="Arial, Helvetica, sans-serif" font-size="38" font-weight="700" fill="#17324d">Tu cuenta ya está preparada.</text>
+  <text x="160" y="545" font-family="Arial, Helvetica, sans-serif" font-size="20" fill="#526477">Hola, {{nombre}}.</text>
+  <text x="160" y="580" font-family="Arial, Helvetica, sans-serif" font-size="20" fill="#526477">Ya puedes ingresar al sistema con estos datos:</text>
+
+  <rect x="160" y="630" width="880" height="284" rx="16" fill="#f7f9fb" stroke="#e1e8ee" stroke-width="2"/>
+  <text x="196" y="681" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="700" letter-spacing="1.8" fill="#718399">DATOS DE ACCESO</text>
+  <line x1="196" y1="707" x2="1004" y2="707" stroke="#e1e8ee" stroke-width="2"/>
+  <text x="196" y="758" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="700" letter-spacing="1.1" fill="#718399">USUARIO</text>
+  <text x="196" y="791" font-family="Arial, Helvetica, sans-serif" font-size="23" font-weight="600" fill="#17324d">{{usuario}}</text>
+  <line x1="196" y1="818" x2="1004" y2="818" stroke="#e1e8ee" stroke-width="2"/>
+  <text x="196" y="863" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="700" letter-spacing="1.1" fill="#718399">CONTRASEÑA TEMPORAL</text>
+  <text x="196" y="895" font-family="Arial, Helvetica, sans-serif" font-size="22" font-weight="600" fill="#17324d">{{contraseña_temporal}}</text>
+
+  <rect x="160" y="956" width="880" height="72" rx="12" fill="#9cc51b"/>
+  <text x="600" y="1002" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="20" font-weight="700" fill="#18324a">INGRESAR AL SISTEMA</text>
+
+  <rect x="160" y="1062" width="880" height="94" rx="12" fill="#fff9e9"/>
+  <rect x="160" y="1062" width="6" height="94" rx="3" fill="#f3a517"/>
+  <text x="190" y="1101" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="700" fill="#59471e">Por seguridad</text>
+  <text x="190" y="1132" font-family="Arial, Helvetica, sans-serif" font-size="17" fill="#665a40">Al ingresar, el sistema te pedirá crear una contraseña personal.</text>
+
+  <line x1="160" y1="1190" x2="1040" y2="1190" stroke="#e6ebef" stroke-width="2"/>
+  <text x="160" y="1227" font-family="Arial, Helvetica, sans-serif" font-size="15" fill="#728194">Si no solicitaste este acceso, contacta al administrador.</text>
+  <text x="160" y="1258" font-family="Arial, Helvetica, sans-serif" font-size="14" fill="#9aa7b4">LAITLED · Dedicados a iluminar el mundo</text>
+</svg>

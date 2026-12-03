@@ -1,8 +1,10 @@
 import hashlib
 import io
 import json
+import logging
 import os
 import re
+import secrets
 import shutil
 import uuid
 import unicodedata
@@ -11,17 +13,23 @@ from datetime import date
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse
 from openpyxl import Workbook, load_workbook
 from passlib.context import CryptContext
 from sqlalchemy import func
 from sqlalchemy import inspect, text
+from sqlalchemy import String, cast, or_, update
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session as DbSession
 
 from .database import Base, SessionLocal, engine, get_db
+from .mailer import MailDeliveryError, MailerConfigurationError, send_temporary_password
 from .models import (
     AuditLog,
     BatchStatusVariant,
@@ -33,6 +41,13 @@ from .models import (
     Session,
     User,
 )
+from .models import (
+    ReferenceCatalog,
+    ReferenceChange,
+    ReferenceCounter,
+    ReferencePaymentProof,
+    ShippingReference,
+)
 from .reconciliation import (
     UnconfiguredStatusError,
     ensure_statuses_configured,
@@ -42,18 +57,141 @@ from .reconciliation import (
 from .schemas import (
     LoginRequest,
     MercadoLibreStatusRulesUpdate,
+    PasswordChange,
     RoleCreate,
     RoleUpdate,
     UserCreate,
     UserUpdate,
 )
 from .schemas import RunExportRequest
+from .schemas import (
+    ReferenceCatalogUpdate,
+    ReferenceCorrection,
+    ReferenceCreate,
+    ReferencePacking,
+    ReferenceReason,
+    ReferenceUpdate,
+)
 
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+logger = logging.getLogger(__name__)
+LEGACY_USER_EMAIL = "joseisaacgarciarivera@gmail.com"
 UPLOAD_DIR = Path(os.getenv("UPLOAD_DIR", "./uploads"))
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(20 * 1024 * 1024)))
+REFERENCE_UPLOAD_DIR = UPLOAD_DIR / "references"
+MAX_REFERENCE_PROOF_BYTES = 5 * 1024 * 1024
+REFERENCE_ORIGINS = {
+    "Mercado Libre": "ML",
+    "Amazon": "AM",
+    "Tienda Digital": "TD",
+    "TikTok": "TT",
+}
+REFERENCE_STATUSES = {"PENDIENTE", "PAGADO", "EN_PROCESO_EMBALAJE", "ENVIADO", "CANCELADO"}
+REFERENCE_ROLE_PERMISSIONS = {
+    "Vendedor": [
+        "referencias.ver_propias",
+        "referencias.crear",
+        "referencias.editar_propia",
+        "referencias.cancelar_propia",
+        "referencias.ticket_propio",
+    ],
+    "Contabilidad": [
+        "referencias.ver_todas",
+        "referencias.confirmar_pago",
+        "referencias.comprobantes",
+        "referencias.bitacora",
+    ],
+    "Almacén": [
+        "referencias.ver_operacion",
+        "referencias.iniciar_embalaje",
+        "referencias.confirmar_envio",
+        "referencias.bitacora_operativa",
+    ],
+    "Consultor": [
+        "referencias.ver_todas",
+        "referencias.historico",
+        "referencias.bitacora",
+    ],
+}
+ROLE_PERMISSION_MODULES = [
+    {
+        "id": "cruce",
+        "name": "Cruce de ventas",
+        "admin_only": False,
+        "actions": [
+            {"id": "access", "label": "Acceso"},
+            {"id": "read", "label": "Consulta"},
+            {"id": "write", "label": "Escritura"},
+        ],
+        "specific_permissions": [
+            {"id": "cargas.ver", "label": "Consultar cargas"},
+            {"id": "cargas.subir", "label": "Subir y eliminar cargas"},
+            {"id": "cruce.ver", "label": "Consultar, ejecutar y eliminar corridas"},
+        ],
+    },
+    {
+        "id": "referencias",
+        "name": "Referencias",
+        "admin_only": False,
+        "actions": [
+            {"id": "access", "label": "Acceso"},
+            {"id": "read", "label": "Consulta"},
+            {"id": "write", "label": "Escritura"},
+        ],
+        "specific_permissions": [
+            {"id": "referencias.ver_propias", "label": "Consultar propias"},
+            {"id": "referencias.ver_todas", "label": "Consultar todas"},
+            {"id": "referencias.ver_operacion", "label": "Consultar operación de almacén"},
+            {"id": "referencias.historico", "label": "Consultar histórico"},
+            {"id": "referencias.crear", "label": "Crear referencias"},
+            {"id": "referencias.editar_propia", "label": "Editar propias"},
+            {"id": "referencias.cancelar_propia", "label": "Cancelar propias"},
+            {"id": "referencias.ticket_propio", "label": "Imprimir ticket propio"},
+            {"id": "referencias.confirmar_pago", "label": "Confirmar pagos"},
+            {"id": "referencias.comprobantes", "label": "Gestionar comprobantes"},
+            {"id": "referencias.bitacora", "label": "Consultar bitácora"},
+            {"id": "referencias.iniciar_embalaje", "label": "Iniciar embalaje"},
+            {"id": "referencias.confirmar_envio", "label": "Confirmar envíos"},
+            {"id": "referencias.bitacora_operativa", "label": "Consultar bitácora operativa"},
+        ],
+    },
+    {
+        "id": "configuracion",
+        "name": "Configuración",
+        "admin_only": False,
+        "actions": [
+            {"id": "access", "label": "Acceso"},
+            {"id": "read", "label": "Consulta"},
+            {"id": "write", "label": "Escritura"},
+        ],
+        "specific_permissions": [],
+    },
+    {
+        "id": "usuarios",
+        "name": "Usuarios",
+        "admin_only": True,
+        "actions": [],
+        "specific_permissions": [],
+    },
+    {
+        "id": "roles",
+        "name": "Roles",
+        "admin_only": True,
+        "actions": [],
+        "specific_permissions": [],
+    },
+]
+DEFAULT_REFERENCE_CATALOG = {
+    "origins": list(REFERENCE_ORIGINS),
+    "carriers": ["DHL", "Estafeta", "FedEx", "Paquetexpress", "Otro"],
+    "cancellation_reasons": ["Cliente desistió", "Venta cancelada", "Error de captura", "Otro"],
+    "bank_name": "",
+    "account_number": "",
+    "clabe": "",
+    "account_holder": "",
+}
 
 ODOO_COLUMNS = [
     "Referencia de la orden",
@@ -75,10 +213,14 @@ QUOTATION_COLUMNS = [
     "Order Lines/Unit Price",
     "Order Lines/Taxes",
     "Sales Team",
+    "Almacén",
+    "Uso",
+    "Lista de precios",
     "Customer Reference",
     "Tags",
     "Numero de Venta ML",
 ]
+
 MERCADO_LIBRE_COLUMNS = [
     "# de venta",
     "Fecha de venta",
@@ -183,17 +325,74 @@ def public_user(user: User):
         "id": user.id,
         "username": user.username,
         "full_name": user.full_name,
+        "email": user.email,
         "active": user.active,
+        "must_change_password": user.must_change_password,
         "roles": [{"id": role.id, "name": role.name} for role in user.roles],
         "permissions": permissions(user.roles),
     }
+
+
+def is_admin_user(user: User) -> bool:
+    role_names = {role.name.casefold() for role in user.roles}
+    return "admin" in role_names or "administrador" in role_names or "admin" in permissions(user.roles)
+
+
+def has_module_permission(user: User, module_id: str, action: str) -> bool:
+    if is_admin_user(user):
+        return True
+    available = set(permissions(user.roles))
+    module_permissions = {
+        level: f"module.{module_id}.{level}"
+        for level in ("access", "read", "write")
+    }
+    if action == "access" and available.intersection(module_permissions.values()):
+        return True
+    if action == "read" and available.intersection(
+        {module_permissions["read"], module_permissions["write"]}
+    ):
+        return True
+    if action == "write" and module_permissions["write"] in available:
+        return True
+    return False
+
+
+def require_module_permission(
+    module_id: str,
+    action: str,
+    user: User,
+    legacy_permissions: tuple[str, ...] = (),
+):
+    if has_module_permission(user, module_id, action):
+        return
+    if not is_admin_user(user) and set(legacy_permissions).intersection(permissions(user.roles)):
+        return
+    raise HTTPException(status_code=403, detail="No tiene permiso para realizar esta acción")
+
+
+def normalize_role_permissions(role_permissions: list[str]) -> list[str]:
+    normalized = set(role_permissions)
+    for module in ROLE_PERMISSION_MODULES:
+        if module["admin_only"]:
+            continue
+        prefix = f"module.{module['id']}."
+        if f"{prefix}write" in normalized:
+            normalized.add(f"{prefix}read")
+            normalized.add(f"{prefix}access")
+        elif f"{prefix}read" in normalized:
+            normalized.add(f"{prefix}access")
+    return sorted(normalized)
 
 
 def add_audit(db: DbSession, user_id: str | None, action: str, detail: str = ""):
     db.add(AuditLog(user_id=user_id, action=action, detail=detail))
 
 
-def require_user(authorization: str = Header(default="", alias="Authorization"), db: DbSession = Depends(get_db)):
+def require_user(
+    request: Request,
+    authorization: str = Header(default="", alias="Authorization"),
+    db: DbSession = Depends(get_db),
+):
     if not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Sesión requerida")
     token = authorization.removeprefix("Bearer ").strip()
@@ -203,14 +402,35 @@ def require_user(authorization: str = Header(default="", alias="Authorization"),
     user = db.query(User).filter(User.id == session.user_id).first()
     if not user or not user.active:
         raise HTTPException(status_code=401, detail="Usuario inactivo")
+    if user.must_change_password and request.url.path not in {
+        "/api/v1/auth/me",
+        "/api/v1/auth/change-password",
+    }:
+        raise HTTPException(status_code=403, detail="Debe cambiar su contraseña temporal para continuar")
     return user
 
 
 def require_permission(permission: str, user: User):
-    role_names = {role.name.lower() for role in user.roles}
-    is_admin = "admin" in role_names or "administrador" in role_names or "admin" in permissions(user.roles)
-    if not is_admin and permission not in permissions(user.roles):
+    if is_admin_user(user):
+        return
+    available = set(permissions(user.roles))
+    if permission in available:
+        return
+    if permission in {"referencias.crear", "referencias.editar_propia"} and has_module_permission(
+        user,
+        "referencias",
+        "write",
+    ):
+        return
+    if permission not in available:
         raise HTTPException(status_code=403, detail="No tiene permiso para realizar esta acción")
+
+
+def ensure_reference_roles(db: DbSession):
+    for role_name, role_permissions in REFERENCE_ROLE_PERMISSIONS.items():
+        role = db.query(Role).filter(func.lower(Role.name) == role_name.lower()).first()
+        if not role:
+            db.add(Role(name=role_name, permissions=json.dumps(role_permissions)))
 
 
 def ensure_recon_package_details_column(database_engine):
@@ -235,9 +455,37 @@ def ensure_recon_export_details_column(database_engine):
         return
     with database_engine.begin() as connection:
         connection.execute(text(f"ALTER TABLE {table_name} ADD COLUMN export_details TEXT"))
+
+
+def ensure_user_auth_columns(database_engine):
+    table_name = User.__tablename__
+    inspector = inspect(database_engine)
+    if table_name not in inspector.get_table_names():
+        return
+    columns = {column["name"] for column in inspector.get_columns(table_name)}
+    with database_engine.begin() as connection:
+        if "email" not in columns:
+            connection.execute(text(f"ALTER TABLE {table_name} ADD COLUMN email VARCHAR"))
+        if "must_change_password" not in columns:
+            connection.execute(
+                text(
+                    f"ALTER TABLE {table_name} "
+                    "ADD COLUMN must_change_password BOOLEAN NOT NULL DEFAULT FALSE"
+                )
+            )
+        connection.execute(
+            text(
+                f"UPDATE {table_name} SET email = :email "
+                "WHERE email IS NULL OR TRIM(email) = ''"
+            ),
+            {"email": LEGACY_USER_EMAIL},
+        )
+
+
 @app.on_event("startup")
 def startup():
     Base.metadata.create_all(bind=engine)
+    ensure_user_auth_columns(engine)
     ensure_recon_package_details_column(engine)
     ensure_recon_export_details_column(engine)
     db = SessionLocal()
@@ -255,11 +503,13 @@ def startup():
             )
             db.add(operator_role)
             db.flush()
+        ensure_reference_roles(db)
         admin = db.query(User).filter(User.username == "admin").first()
         if not admin:
             admin = User(
                 username="admin",
                 full_name="Administrador",
+                email=LEGACY_USER_EMAIL,
                 password_hash=pwd_context.hash("admin123"),
                 active=True,
                 roles=[admin_role],
@@ -287,6 +537,29 @@ def me(user: User = Depends(require_user)):
     return public_user(user)
 
 
+@app.post("/api/v1/auth/change-password")
+def change_temporary_password(
+    payload: PasswordChange,
+    authorization: str = Header(default="", alias="Authorization"),
+    db: DbSession = Depends(get_db),
+    user: User = Depends(require_user),
+):
+    if not user.must_change_password:
+        raise HTTPException(status_code=400, detail="No hay una contraseña temporal pendiente de cambio")
+    if pwd_context.verify(payload.new_password, user.password_hash):
+        raise HTTPException(status_code=422, detail="La nueva contraseña debe ser diferente")
+    current_token = authorization.removeprefix("Bearer ").strip()
+    user.password_hash = pwd_context.hash(payload.new_password)
+    user.must_change_password = False
+    db.query(Session).filter(
+        Session.user_id == user.id,
+        Session.id != current_token,
+    ).delete(synchronize_session=False)
+    add_audit(db, user.id, "auth.password_changed", "Se cambió la contraseña temporal")
+    db.commit()
+    return public_user(user)
+
+
 @app.post("/api/v1/auth/logout")
 def logout(authorization: str = Header(default="", alias="Authorization"), db: DbSession = Depends(get_db)):
     token = authorization.removeprefix("Bearer ").strip()
@@ -301,10 +574,17 @@ def list_roles(db: DbSession = Depends(get_db), user: User = Depends(require_use
     return [{"id": role.id, "name": role.name, "permissions": json.loads(role.permissions)} for role in db.query(Role).order_by(Role.name)]
 
 
+@app.get("/api/v1/permissions/modules")
+def list_permission_modules(user: User = Depends(require_user)):
+    require_permission("admin", user)
+    return ROLE_PERMISSION_MODULES
+
+
 @app.post("/api/v1/roles", status_code=201)
 def create_role(payload: RoleCreate, db: DbSession = Depends(get_db), user: User = Depends(require_user)):
     require_permission("admin", user)
-    role = Role(name=payload.name.strip(), permissions=json.dumps(payload.permissions))
+    normalized_permissions = normalize_role_permissions(payload.permissions)
+    role = Role(name=payload.name.strip(), permissions=json.dumps(normalized_permissions))
     db.add(role)
     try:
         db.commit()
@@ -313,7 +593,7 @@ def create_role(payload: RoleCreate, db: DbSession = Depends(get_db), user: User
         raise HTTPException(status_code=409, detail="Ya existe un rol con ese nombre")
     add_audit(db, user.id, "roles.create", role.name)
     db.commit()
-    return {"id": role.id, "name": role.name, "permissions": payload.permissions}
+    return {"id": role.id, "name": role.name, "permissions": normalized_permissions}
 
 
 @app.patch("/api/v1/roles/{role_id}")
@@ -322,10 +602,15 @@ def update_role(role_id: str, payload: RoleUpdate, db: DbSession = Depends(get_d
     role = db.query(Role).filter(Role.id == role_id).first()
     if not role:
         raise HTTPException(status_code=404, detail="Rol no encontrado")
+    if payload.permissions is not None and (
+        role.name.casefold() in {"admin", "administrador"}
+        or "admin" in json.loads(role.permissions)
+    ):
+        raise HTTPException(status_code=400, detail="Los permisos de Administrador no se pueden modificar")
     if payload.name is not None:
         role.name = payload.name.strip()
     if payload.permissions is not None:
-        role.permissions = json.dumps(payload.permissions)
+        role.permissions = json.dumps(normalize_role_permissions(payload.permissions))
     add_audit(db, user.id, "roles.update", role.name)
     db.commit()
     return {"id": role.id, "name": role.name, "permissions": json.loads(role.permissions)}
@@ -337,25 +622,60 @@ def list_users(db: DbSession = Depends(get_db), user: User = Depends(require_use
     return [public_user(item) for item in db.query(User).order_by(User.full_name)]
 
 
+def generate_temporary_password() -> str:
+    return secrets.token_urlsafe(15)
+
+
 @app.post("/api/v1/users", status_code=201)
 def create_user(payload: UserCreate, db: DbSession = Depends(get_db), user: User = Depends(require_user)):
     require_permission("admin", user)
     roles = db.query(Role).filter(Role.id.in_(payload.role_ids)).all()
+    temporary_password = generate_temporary_password()
     item = User(
         username=payload.username.strip(),
         full_name=payload.full_name.strip(),
-        password_hash=pwd_context.hash(payload.password),
+        email=str(payload.email).strip().lower(),
+        password_hash=pwd_context.hash(temporary_password),
+        must_change_password=True,
         active=payload.active,
         roles=roles,
     )
     db.add(item)
+    add_audit(db, user.id, "users.create", item.username)
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Ya existe un usuario con ese nombre")
+    try:
+        send_temporary_password(item.email, item.username, temporary_password)
+    except MailerConfigurationError:
+        logger.exception("SMTP is not configured while creating user %s", item.username)
+        db.rollback()
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "email_delivery_failed",
+                "message": "No se pudo enviar el correo y el usuario no se creó. Configura SMTP e inténtalo de nuevo.",
+                "user_created": False,
+            },
+        )
+    except MailDeliveryError:
+        logger.exception("Email delivery failed while creating user %s", item.username)
+        db.rollback()
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "code": "email_delivery_failed",
+                "message": "No se pudo enviar el correo y el usuario no se creó. Revisa SMTP e inténtalo de nuevo.",
+                "user_created": False,
+            },
+        )
     try:
         db.commit()
     except IntegrityError:
         db.rollback()
         raise HTTPException(status_code=409, detail="Ya existe un usuario con ese nombre")
-    add_audit(db, user.id, "users.create", item.username)
-    db.commit()
     return public_user(item)
 
 
@@ -369,8 +689,8 @@ def update_user(user_id: str, payload: UserUpdate, db: DbSession = Depends(get_d
         item.username = payload.username.strip()
     if payload.full_name is not None:
         item.full_name = payload.full_name.strip()
-    if payload.password:
-        item.password_hash = pwd_context.hash(payload.password)
+    if payload.email is not None:
+        item.email = str(payload.email).strip().lower()
     if payload.role_ids is not None:
         item.roles = db.query(Role).filter(Role.id.in_(payload.role_ids)).all()
     if payload.active is not None:
@@ -382,6 +702,53 @@ def update_user(user_id: str, payload: UserUpdate, db: DbSession = Depends(get_d
         db.rollback()
         raise HTTPException(status_code=409, detail="Ya existe un usuario con ese nombre")
     return public_user(item)
+
+
+@app.post("/api/v1/users/{user_id}/reset-password")
+def reset_user_password(
+    user_id: str,
+    db: DbSession = Depends(get_db),
+    user: User = Depends(require_user),
+):
+    require_permission("admin", user)
+    item = db.query(User).filter(User.id == user_id).first()
+    if not item:
+        raise HTTPException(status_code=404, detail="Usuario no encontrado")
+    if not item.email:
+        raise HTTPException(status_code=422, detail="El usuario no tiene un correo electrónico configurado")
+
+    temporary_password = generate_temporary_password()
+    item.password_hash = pwd_context.hash(temporary_password)
+    item.must_change_password = True
+    db.query(Session).filter(Session.user_id == item.id).delete(synchronize_session=False)
+    add_audit(db, user.id, "users.password_reset", item.username)
+
+    try:
+        send_temporary_password(item.email, item.username, temporary_password)
+    except MailerConfigurationError:
+        logger.exception("SMTP is not configured while resetting password for user %s", item.username)
+        db.rollback()
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "email_delivery_failed",
+                "message": "No se pudo enviar el correo; la contraseña actual y las sesiones se conservaron. Configura SMTP e inténtalo de nuevo.",
+                "password_reset": False,
+            },
+        )
+    except MailDeliveryError:
+        logger.exception("Email delivery failed while resetting password for user %s", item.username)
+        db.rollback()
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "code": "email_delivery_failed",
+                "message": "No se pudo enviar el correo; la contraseña actual y las sesiones se conservaron. Revisa SMTP e inténtalo de nuevo.",
+                "password_reset": False,
+            },
+        )
+    db.commit()
+    return {"message": f"Se envió una contraseña temporal a {item.email}"}
 
 
 @app.delete("/api/v1/users/{user_id}")
@@ -721,6 +1088,8 @@ def serialize_marketplace_date(value):
     if isinstance(value, date):
         return value.isoformat()
     return normalize_optional_text(value)
+
+
 def persist_status_variants(db: DbSession, batch_id: str, status_counts: dict[str, int]):
     for status_value, row_count in status_counts.items():
         rule = db.query(MercadoLibreStatusRule).filter(
@@ -757,7 +1126,7 @@ def sync_existing_status_variants(db: DbSession):
 
 @app.get("/api/v1/batches")
 def list_batches(db: DbSession = Depends(get_db), user: User = Depends(require_user)):
-    require_permission("cargas.ver", user)
+    require_module_permission("cruce", "read", user, ("cargas.ver",))
     items = db.query(ImportBatch).order_by(ImportBatch.created_at.desc()).all()
     return [
         {
@@ -779,7 +1148,7 @@ def list_batches(db: DbSession = Depends(get_db), user: User = Depends(require_u
 
 @app.get("/api/v1/configuration/marketplace-statuses")
 def list_marketplace_statuses(db: DbSession = Depends(get_db), user: User = Depends(require_user)):
-    require_permission("admin", user)
+    require_module_permission("configuracion", "read", user)
     sync_existing_status_variants(db)
     db.commit()
     rows = db.query(
@@ -811,7 +1180,7 @@ def update_marketplace_statuses(
     db: DbSession = Depends(get_db),
     user: User = Depends(require_user),
 ):
-    require_permission("admin", user)
+    require_module_permission("configuracion", "write", user)
     sync_existing_status_variants(db)
     requested_ids = [item.id for item in payload.rules]
     if len(requested_ids) != len(set(requested_ids)):
@@ -838,7 +1207,7 @@ async def upload_batch(
     db: DbSession = Depends(get_db),
     user: User = Depends(require_user),
 ):
-    require_permission("cargas.subir", user)
+    require_module_permission("cruce", "write", user, ("cargas.subir",))
     if source not in {"mercado_libre", "odoo"}:
         raise HTTPException(status_code=400, detail="Origen no válido")
     if not file.filename or not file.filename.lower().endswith(".xlsx"):
@@ -917,7 +1286,7 @@ async def upload_batch(
 
 @app.delete("/api/v1/batches/{batch_id}")
 def delete_batch(batch_id: str, db: DbSession = Depends(get_db), user: User = Depends(require_user)):
-    require_permission("cargas.subir", user)
+    require_module_permission("cruce", "write", user, ("cargas.subir",))
     batch = db.query(ImportBatch).filter(ImportBatch.id == batch_id).first()
     if not batch:
         raise HTTPException(status_code=404, detail="Carga no encontrada")
@@ -944,7 +1313,7 @@ def delete_batch(batch_id: str, db: DbSession = Depends(get_db), user: User = De
 
 @app.get("/api/v1/runs")
 def list_runs(db: DbSession = Depends(get_db), user: User = Depends(require_user)):
-    require_permission("cruce.ver", user)
+    require_module_permission("cruce", "read", user, ("cruce.ver",))
     items = db.query(ReconRun).order_by(ReconRun.created_at.desc()).all()
     return [
         {
@@ -963,7 +1332,7 @@ def list_runs(db: DbSession = Depends(get_db), user: User = Depends(require_user
 
 @app.delete("/api/v1/runs/{run_id}")
 def delete_run(run_id: str, db: DbSession = Depends(get_db), user: User = Depends(require_user)):
-    require_permission("cruce.ver", user)
+    require_module_permission("cruce", "write", user, ("cruce.ver",))
     run = db.query(ReconRun).filter(ReconRun.id == run_id).first()
     if not run:
         raise HTTPException(status_code=404, detail="Corrida no encontrada")
@@ -977,7 +1346,7 @@ def delete_run(run_id: str, db: DbSession = Depends(get_db), user: User = Depend
 
 @app.post("/api/v1/runs", status_code=201)
 def create_run(payload: dict, db: DbSession = Depends(get_db), user: User = Depends(require_user)):
-    require_permission("cruce.ver", user)
+    require_module_permission("cruce", "write", user, ("cruce.ver",))
     ml_batch_id = payload.get("ml_batch_id")
     odoo_batch_id = payload.get("odoo_batch_id")
     ml_batch = db.query(ImportBatch).filter(ImportBatch.id == ml_batch_id, ImportBatch.source == "mercado_libre").first()
@@ -1048,7 +1417,7 @@ def create_run(payload: dict, db: DbSession = Depends(get_db), user: User = Depe
 
 @app.get("/api/v1/runs/{run_id}/results")
 def list_run_results(run_id: str, db: DbSession = Depends(get_db), user: User = Depends(require_user)):
-    require_permission("cruce.ver", user)
+    require_module_permission("cruce", "read", user, ("cruce.ver",))
     run = db.query(ReconRun).filter(ReconRun.id == run_id).first()
     if not run:
         raise HTTPException(status_code=404, detail="Corrida no encontrada")
@@ -1069,6 +1438,7 @@ def list_run_results(run_id: str, db: DbSession = Depends(get_db), user: User = 
         ):
             return "non_comparable"
         return item.category
+
     return [
         {
             "id": item.id,
@@ -1096,7 +1466,7 @@ def export_run(
     db: DbSession = Depends(get_db),
     user: User = Depends(require_user),
 ):
-    require_permission("cruce.ver", user)
+    require_module_permission("cruce", "read", user, ("cruce.ver",))
     run = db.query(ReconRun).filter(ReconRun.id == run_id).first()
     if not run:
         raise HTTPException(status_code=404, detail="Corrida no encontrada")
@@ -1243,8 +1613,12 @@ def build_quotations_workbook(results):
             if line_index == 0:
                 values[1] = "MERCADO LIBRE P. EN GRAL."
                 values[2] = order_date or ""
-                values[10] = customer_reference
-                values[12] = sale_number
+                values[9] = "Sitio web"
+                values[10] = "ML Full"
+                values[11] = "Gastos en general"
+                values[12] = "MercadoLibre"
+                values[13] = customer_reference
+                values[15] = sale_number
             values[5] = sku
             values[6] = quantity
             values[7] = unit_price
@@ -1257,8 +1631,693 @@ def build_quotations_workbook(results):
                     else "yyyy-mm-dd"
                 )
     return workbook
+
+
 @app.get("/api/v1/audit")
 def list_audit(db: DbSession = Depends(get_db), user: User = Depends(require_user)):
     require_permission("admin", user)
     items = db.query(AuditLog).order_by(AuditLog.created_at.desc()).limit(200).all()
     return [{"id": item.id, "user_id": item.user_id, "action": item.action, "detail": item.detail, "created_at": item.created_at.isoformat()} for item in items]
+
+
+def _reference_permission_set(user: User) -> set[str]:
+    return set(permissions(user.roles))
+
+
+def _is_reference_admin(user: User) -> bool:
+    role_names = {role.name.casefold() for role in user.roles}
+    return "admin" in role_names or "administrador" in role_names or "admin" in _reference_permission_set(user)
+
+
+def _require_reference_access(user: User, *required_permissions: str):
+    if _is_reference_admin(user):
+        return
+    available = _reference_permission_set(user)
+    if not has_module_permission(user, "referencias", "read") and not any(
+        permission in available for permission in required_permissions
+    ):
+        raise HTTPException(status_code=403, detail="No tiene permiso para consultar el módulo Referencias")
+
+
+def _reference_is_warehouse(user: User) -> bool:
+    return "referencias.ver_operacion" in _reference_permission_set(user) and not _is_reference_admin(user)
+
+
+def _reference_has_full_access(user: User) -> bool:
+    return (
+        _is_reference_admin(user)
+        or "referencias.ver_todas" in _reference_permission_set(user)
+        or has_module_permission(user, "referencias", "read")
+    )
+
+
+def _reference_warehouse_only_for(reference: ShippingReference, user: User) -> bool:
+    if not _reference_is_warehouse(user) or _reference_has_full_access(user):
+        return False
+    available = _reference_permission_set(user)
+    return not ("referencias.ver_propias" in available and reference.seller_id == user.id)
+
+
+def _reference_address_complete(reference: ShippingReference) -> bool:
+    required = (
+        reference.postal_code,
+        reference.street,
+        reference.exterior_number,
+        reference.neighborhood,
+        reference.municipality,
+        reference.state,
+    )
+    return all(value and value.strip() for value in required)
+
+
+def _reference_payload(reference: ShippingReference, warehouse_view: bool = False) -> dict:
+    return {
+        "id": reference.id,
+        "reference_code": reference.reference_code,
+        "origin": reference.origin,
+        "sale_number": reference.sale_number,
+        "quote_number": None if warehouse_view else reference.quote_number,
+        "amount": None if warehouse_view else str(reference.amount),
+        "currency": reference.currency,
+        "postal_code": reference.postal_code,
+        "street": reference.street,
+        "exterior_number": reference.exterior_number,
+        "interior_number": reference.interior_number,
+        "neighborhood": reference.neighborhood,
+        "municipality": reference.municipality,
+        "state": reference.state,
+        "address_references": reference.address_references,
+        "customer_name": reference.customer_name,
+        "seller_id": None if warehouse_view else reference.seller_id,
+        "seller_name": None if warehouse_view else reference.seller.full_name,
+        "status": reference.status,
+        "paid_at": reference.paid_at.isoformat() if reference.paid_at else None,
+        "carrier": reference.carrier,
+        "tracking_number": reference.tracking_number,
+        "packed_at": reference.packed_at.isoformat() if reference.packed_at else None,
+        "shipped_at": reference.shipped_at.isoformat() if reference.shipped_at else None,
+        "cancellation_reason": None if warehouse_view else reference.cancellation_reason,
+        "created_at": reference.created_at.isoformat(),
+        "updated_at": reference.updated_at.isoformat(),
+    }
+
+
+def _record_reference_change(
+    db: DbSession,
+    reference: ShippingReference,
+    user: User,
+    action: str,
+    detail: dict | str = "",
+    previous_status: str | None = None,
+    new_status: str | None = None,
+):
+    serialized_detail = json.dumps(detail, ensure_ascii=False, default=str) if isinstance(detail, dict) else detail
+    db.add(
+        ReferenceChange(
+            reference_id=reference.id,
+            user_id=user.id,
+            action=action,
+            previous_status=previous_status,
+            new_status=new_status,
+            detail=serialized_detail,
+        )
+    )
+    add_audit(db, user.id, f"referencias.{action.lower()}", f"{reference.reference_code}: {serialized_detail}")
+
+
+def _next_reference_code(db: DbSession, origin: str, year: int) -> str:
+    dialect = db.get_bind().dialect.name
+    if dialect == "sqlite":
+        db.execute(
+            sqlite_insert(ReferenceCounter)
+            .values(year=year, value=0)
+            .on_conflict_do_nothing(index_elements=[ReferenceCounter.year])
+        )
+    elif dialect == "postgresql":
+        db.execute(
+            postgresql_insert(ReferenceCounter)
+            .values(year=year, value=0)
+            .on_conflict_do_nothing(index_elements=[ReferenceCounter.year])
+        )
+    else:
+        counter = db.query(ReferenceCounter).filter(ReferenceCounter.year == year).with_for_update().first()
+        if not counter:
+            counter = ReferenceCounter(year=year, value=0)
+            db.add(counter)
+            db.flush()
+
+    next_value = db.execute(
+        update(ReferenceCounter)
+        .where(ReferenceCounter.year == year)
+        .values(value=ReferenceCounter.value + 1)
+        .returning(ReferenceCounter.value)
+    ).scalar_one()
+    return f"LTL-{REFERENCE_ORIGINS[origin]}-{year}-{next_value:06d}"
+
+
+def _get_reference_or_404(db: DbSession, reference_id: str) -> ShippingReference:
+    reference = db.query(ShippingReference).filter(ShippingReference.id == reference_id).first()
+    if not reference:
+        raise HTTPException(status_code=404, detail="Referencia no encontrada")
+    return reference
+
+
+def _require_reference_visibility(reference: ShippingReference, user: User):
+    if _reference_has_full_access(user):
+        return
+    available = _reference_permission_set(user)
+    if _reference_is_warehouse(user):
+        operational_status = reference.status in {"PAGADO", "EN_PROCESO_EMBALAJE", "ENVIADO", "CANCELADO"}
+        own_reference = "referencias.ver_propias" in available and reference.seller_id == user.id
+        historical_reference = "referencias.historico" in available and reference.status in {"ENVIADO", "CANCELADO"}
+        if operational_status or own_reference or historical_reference:
+            return
+        raise HTTPException(status_code=404, detail="Referencia no encontrada")
+    if "referencias.ver_propias" in available and reference.seller_id == user.id:
+        return
+    if "referencias.historico" in available and reference.status in {"ENVIADO", "CANCELADO"}:
+        return
+    raise HTTPException(status_code=404, detail="Referencia no encontrada")
+
+
+def _reference_catalog(db: DbSession) -> dict:
+    values = {item.key: json.loads(item.value) for item in db.query(ReferenceCatalog).all()}
+    catalog = {**DEFAULT_REFERENCE_CATALOG, **values}
+    catalog["origins"] = [origin for origin in catalog["origins"] if origin in REFERENCE_ORIGINS]
+    return catalog
+
+
+@app.get("/api/v1/references/catalog")
+def get_reference_catalog(db: DbSession = Depends(get_db), user: User = Depends(require_user)):
+    _require_reference_access(
+        user,
+        "referencias.ver_propias",
+        "referencias.ver_todas",
+        "referencias.ver_operacion",
+        "referencias.historico",
+    )
+    catalog = _reference_catalog(db)
+    allowed_catalog_roles = {"referencias.ticket_propio", "referencias.comprobantes"}
+    if not (_is_reference_admin(user) or allowed_catalog_roles & _reference_permission_set(user)):
+        catalog.update({"bank_name": "", "account_number": "", "clabe": "", "account_holder": ""})
+    return catalog
+
+
+@app.put("/api/v1/references/catalog")
+def update_reference_catalog(
+    payload: ReferenceCatalogUpdate,
+    db: DbSession = Depends(get_db),
+    user: User = Depends(require_user),
+):
+    require_permission("admin", user)
+    data = payload.model_dump()
+    data["origins"] = list(dict.fromkeys(data["origins"]))
+    data["carriers"] = list(dict.fromkeys(value.strip() for value in data["carriers"] if value.strip()))
+    data["cancellation_reasons"] = list(dict.fromkeys(value.strip() for value in data["cancellation_reasons"] if value.strip()))
+    if not data["carriers"] or not data["cancellation_reasons"]:
+        raise HTTPException(status_code=422, detail="Configura al menos una paquetería y un motivo de cancelación")
+    if data["clabe"] and (len(data["clabe"]) != 18 or not data["clabe"].isdigit()):
+        raise HTTPException(status_code=422, detail="La CLABE debe tener exactamente 18 dígitos")
+    for key, value in data.items():
+        setting = db.query(ReferenceCatalog).filter(ReferenceCatalog.key == key).first()
+        if not setting:
+            setting = ReferenceCatalog(key=key, value=json.dumps(value, ensure_ascii=False), updated_by=user.id)
+            db.add(setting)
+        else:
+            setting.value = json.dumps(value, ensure_ascii=False)
+            setting.updated_by = user.id
+            setting.updated_at = datetime.utcnow()
+    add_audit(db, user.id, "referencias.catalogo.actualizado", "Catálogos y datos bancarios actualizados")
+    db.commit()
+    return _reference_catalog(db)
+
+
+@app.get("/api/v1/references")
+def list_references(
+    status: str | None = None,
+    origin: str | None = None,
+    search: str | None = None,
+    seller_id: str | None = None,
+    created_from: date | None = None,
+    created_to: date | None = None,
+    limit: int = 100,
+    offset: int = 0,
+    db: DbSession = Depends(get_db),
+    user: User = Depends(require_user),
+):
+    _require_reference_access(
+        user,
+        "referencias.ver_propias",
+        "referencias.ver_todas",
+        "referencias.ver_operacion",
+        "referencias.historico",
+    )
+    if created_from and created_to and created_from > created_to:
+        raise HTTPException(status_code=422, detail="El rango de fechas no es válido")
+    query = db.query(ShippingReference)
+    if _reference_is_warehouse(user) and not _reference_has_full_access(user):
+        operational_scope = ShippingReference.status.in_(["PAGADO", "EN_PROCESO_EMBALAJE", "ENVIADO", "CANCELADO"])
+        scopes = [operational_scope]
+        if "referencias.ver_propias" in _reference_permission_set(user):
+            scopes.append(ShippingReference.seller_id == user.id)
+        query = query.filter(or_(*scopes))
+    elif seller_id and _is_reference_admin(user):
+        query = query.filter(ShippingReference.seller_id == seller_id)
+    elif not _reference_has_full_access(user):
+        scopes = []
+        if "referencias.ver_propias" in _reference_permission_set(user):
+            scopes.append(ShippingReference.seller_id == user.id)
+        if "referencias.historico" in _reference_permission_set(user):
+            scopes.append(ShippingReference.status.in_(["ENVIADO", "CANCELADO"]))
+        if scopes:
+            query = query.filter(or_(*scopes))
+    if status:
+        statuses = [value.strip() for value in status.split(",") if value.strip()]
+        if not statuses or any(value not in REFERENCE_STATUSES for value in statuses):
+            raise HTTPException(status_code=422, detail="Estado de referencia inválido")
+        if (
+            _reference_is_warehouse(user)
+            and not _reference_has_full_access(user)
+            and "referencias.ver_propias" not in _reference_permission_set(user)
+            and "PENDIENTE" in statuses
+        ):
+            raise HTTPException(status_code=403, detail="Almacén no tiene acceso a referencias pendientes")
+        query = query.filter(ShippingReference.status.in_(statuses))
+    if origin:
+        if origin not in REFERENCE_ORIGINS:
+            raise HTTPException(status_code=422, detail="Origen inválido")
+        query = query.filter(ShippingReference.origin == origin)
+    if search and search.strip():
+        term = f"%{search.strip()}%"
+        search_filters = [
+            ShippingReference.reference_code.ilike(term),
+            ShippingReference.sale_number.ilike(term),
+        ]
+        if not _reference_is_warehouse(user) or _reference_has_full_access(user):
+            query = query.join(User, User.id == ShippingReference.seller_id)
+            search_filters.extend([
+                ShippingReference.quote_number.ilike(term),
+                User.full_name.ilike(term),
+                cast(ShippingReference.amount, String).ilike(term),
+            ])
+        query = query.filter(or_(*search_filters))
+    if created_from:
+        query = query.filter(ShippingReference.created_at >= datetime.combine(created_from, datetime.min.time()))
+    if created_to:
+        query = query.filter(ShippingReference.created_at < datetime.combine(created_to + timedelta(days=1), datetime.min.time()))
+    total = query.count()
+    items = query.order_by(ShippingReference.created_at.desc()).offset(max(offset, 0)).limit(min(max(limit, 1), 200)).all()
+    return {
+        "items": [_reference_payload(item, _reference_warehouse_only_for(item, user)) for item in items],
+        "total": total,
+    }
+
+
+@app.post("/api/v1/references", status_code=201)
+def create_reference(
+    payload: ReferenceCreate,
+    db: DbSession = Depends(get_db),
+    user: User = Depends(require_user),
+):
+    require_permission("referencias.crear", user)
+    is_admin = _is_reference_admin(user)
+    if not is_admin and payload.seller_id and payload.seller_id != user.id:
+        raise HTTPException(status_code=403, detail="No puede asignar una referencia a otro vendedor")
+    seller_id = payload.seller_id if is_admin and payload.seller_id else user.id
+    seller = db.query(User).filter(User.id == seller_id, User.active.is_(True)).first()
+    if not seller:
+        raise HTTPException(status_code=422, detail="Selecciona un vendedor activo")
+    if "referencias.ver_propias" not in _reference_permission_set(seller):
+        raise HTTPException(status_code=422, detail="El usuario seleccionado no tiene el rol Vendedor")
+    values = payload.model_dump(exclude={"seller_id"})
+    values = {key: value.strip() if isinstance(value, str) else value for key, value in values.items()}
+    if not values["sale_number"] or not values["quote_number"]:
+        raise HTTPException(status_code=422, detail="Número de venta y cotización son obligatorios")
+    if payload.origin not in _reference_catalog(db)["origins"]:
+        raise HTTPException(status_code=422, detail="El origen seleccionado está inactivo")
+    duplicate = (
+        db.query(ShippingReference)
+        .filter(
+            ShippingReference.origin == payload.origin,
+            ShippingReference.sale_number == values["sale_number"],
+            ShippingReference.status.notin_(["ENVIADO", "CANCELADO"]),
+        )
+        .first()
+    )
+    if duplicate:
+        raise HTTPException(status_code=409, detail="Ya existe una referencia activa para esta venta")
+    reference = ShippingReference(
+        **values,
+        reference_code=_next_reference_code(db, payload.origin, datetime.utcnow().year),
+        seller_id=seller_id,
+        created_by=user.id,
+    )
+    try:
+        db.add(reference)
+        db.flush()
+        _record_reference_change(
+            db,
+            reference,
+            user,
+            "CREADO",
+            {"origen": reference.origin, "numero_venta": reference.sale_number},
+            new_status=reference.status,
+        )
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        duplicate = (
+            db.query(ShippingReference)
+            .filter(
+                ShippingReference.origin == payload.origin,
+                ShippingReference.sale_number == payload.sale_number.strip(),
+                ShippingReference.status.notin_(["ENVIADO", "CANCELADO"]),
+            )
+            .first()
+        )
+        if duplicate:
+            raise HTTPException(status_code=409, detail="Ya existe una referencia activa para esta venta")
+        raise
+    db.refresh(reference)
+    return _reference_payload(reference)
+
+
+@app.get("/api/v1/references/{reference_id}")
+def get_reference(
+    reference_id: str,
+    db: DbSession = Depends(get_db),
+    user: User = Depends(require_user),
+):
+    reference = _get_reference_or_404(db, reference_id)
+    _require_reference_visibility(reference, user)
+    warehouse_view = _reference_warehouse_only_for(reference, user)
+    changes = (
+        db.query(ReferenceChange, User.full_name)
+        .join(User, User.id == ReferenceChange.user_id)
+        .filter(ReferenceChange.reference_id == reference.id)
+        .order_by(ReferenceChange.created_at.asc())
+        .all()
+    )
+    if warehouse_view:
+        changes = [row for row in changes if row[0].action in {"INICIADO_EMBALAJE", "MARCADO_ENVIADO"}]
+    return {
+        **_reference_payload(reference, warehouse_view),
+        "changes": [
+            {
+                "id": change.id,
+                "action": change.action,
+                "previous_status": change.previous_status,
+                "new_status": change.new_status,
+                "detail": "" if warehouse_view else change.detail,
+                "user_name": "" if warehouse_view else full_name,
+                "created_at": change.created_at.isoformat(),
+            }
+            for change, full_name in changes
+        ],
+        "proofs": (
+            []
+            if warehouse_view or not ({"referencias.comprobantes"} & _reference_permission_set(user)) and not _is_reference_admin(user)
+            else [
+                {
+                    "id": proof.id,
+                    "original_name": proof.original_name,
+                    "created_at": proof.created_at.isoformat(),
+                    "created_by": proof.created_by,
+                }
+                for proof in db.query(ReferencePaymentProof)
+                .filter(ReferencePaymentProof.reference_id == reference.id)
+                .order_by(ReferencePaymentProof.created_at.desc())
+            ]
+        ),
+    }
+
+
+@app.patch("/api/v1/references/{reference_id}")
+def update_reference(
+    reference_id: str,
+    payload: ReferenceUpdate,
+    db: DbSession = Depends(get_db),
+    user: User = Depends(require_user),
+):
+    reference = _get_reference_or_404(db, reference_id)
+    is_admin = _is_reference_admin(user)
+    if not is_admin:
+        require_permission("referencias.editar_propia", user)
+        if reference.seller_id != user.id:
+            raise HTTPException(status_code=404, detail="Referencia no encontrada")
+    if reference.status != "PENDIENTE":
+        raise HTTPException(status_code=409, detail="Solo se pueden editar referencias pendientes")
+    changes = payload.model_dump(exclude_unset=True)
+    changes.pop("seller_id", None)
+    if not changes:
+        raise HTTPException(status_code=422, detail="No hay cambios para guardar")
+    normalized_changes = {key: value.strip() if isinstance(value, str) else value for key, value in changes.items()}
+    for required_field in ("origin", "sale_number", "quote_number", "amount"):
+        if required_field in normalized_changes and normalized_changes[required_field] is None:
+            raise HTTPException(status_code=422, detail=f"El campo {required_field} no puede quedar vacío")
+    if "origin" in normalized_changes and normalized_changes["origin"] not in _reference_catalog(db)["origins"]:
+        raise HTTPException(status_code=422, detail="El origen seleccionado está inactivo")
+    next_origin = normalized_changes.get("origin", reference.origin)
+    next_sale_number = normalized_changes.get("sale_number", reference.sale_number)
+    duplicate = (
+        db.query(ShippingReference)
+        .filter(
+            ShippingReference.id != reference.id,
+            ShippingReference.origin == next_origin,
+            ShippingReference.sale_number == next_sale_number,
+            ShippingReference.status.notin_(["ENVIADO", "CANCELADO"]),
+        )
+        .first()
+    )
+    if duplicate:
+        raise HTTPException(status_code=409, detail="Ya existe una referencia activa para esta venta")
+    old_status = reference.status
+    for key, value in normalized_changes.items():
+        setattr(reference, key, value)
+    _record_reference_change(db, reference, user, "EDITADO", normalized_changes, old_status, reference.status)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Ya existe una referencia activa para esta venta")
+    db.refresh(reference)
+    return _reference_payload(reference)
+
+
+@app.post("/api/v1/references/{reference_id}/pay")
+def mark_reference_paid(
+    reference_id: str,
+    db: DbSession = Depends(get_db),
+    user: User = Depends(require_user),
+):
+    require_permission("referencias.confirmar_pago", user)
+    reference = _get_reference_or_404(db, reference_id)
+    if reference.status != "PENDIENTE":
+        raise HTTPException(status_code=409, detail="Solo una referencia pendiente puede marcarse como pagada")
+    if not _reference_address_complete(reference):
+        raise HTTPException(status_code=422, detail="Completa la dirección y el código postal antes de confirmar el pago")
+    previous_status = reference.status
+    reference.status = "PAGADO"
+    reference.paid_at = datetime.utcnow()
+    _record_reference_change(db, reference, user, "MARCADO_PAGADO", previous_status=previous_status, new_status=reference.status)
+    db.commit()
+    return _reference_payload(reference)
+
+
+@app.post("/api/v1/references/{reference_id}/packing")
+def start_reference_packing(
+    reference_id: str,
+    payload: ReferencePacking,
+    db: DbSession = Depends(get_db),
+    user: User = Depends(require_user),
+):
+    require_permission("referencias.iniciar_embalaje", user)
+    reference = _get_reference_or_404(db, reference_id)
+    if reference.status != "PAGADO":
+        raise HTTPException(status_code=409, detail="Solo se puede iniciar el embalaje de una referencia PAGADA")
+    catalog = _reference_catalog(db)
+    if payload.carrier.strip() not in catalog["carriers"]:
+        raise HTTPException(status_code=422, detail="Selecciona una paquetería configurada")
+    if not payload.tracking_number.strip():
+        raise HTTPException(status_code=422, detail="El número de guía es obligatorio")
+    previous_status = reference.status
+    reference.status = "EN_PROCESO_EMBALAJE"
+    reference.carrier = payload.carrier.strip()
+    reference.tracking_number = payload.tracking_number.strip()
+    reference.packed_at = datetime.utcnow()
+    _record_reference_change(
+        db,
+        reference,
+        user,
+        "INICIADO_EMBALAJE",
+        {"paqueteria": reference.carrier, "guia": reference.tracking_number},
+        previous_status,
+        reference.status,
+    )
+    db.commit()
+    return _reference_payload(reference)
+
+
+@app.post("/api/v1/references/{reference_id}/ship")
+def ship_reference(
+    reference_id: str,
+    db: DbSession = Depends(get_db),
+    user: User = Depends(require_user),
+):
+    require_permission("referencias.confirmar_envio", user)
+    reference = _get_reference_or_404(db, reference_id)
+    if reference.status != "EN_PROCESO_EMBALAJE" or not reference.tracking_number:
+        raise HTTPException(status_code=409, detail="La referencia debe estar en embalaje y tener guía antes del envío")
+    previous_status = reference.status
+    reference.status = "ENVIADO"
+    reference.shipped_at = datetime.utcnow()
+    _record_reference_change(db, reference, user, "MARCADO_ENVIADO", previous_status=previous_status, new_status=reference.status)
+    db.commit()
+    return _reference_payload(reference)
+
+
+@app.post("/api/v1/references/{reference_id}/cancel")
+def cancel_reference(
+    reference_id: str,
+    payload: ReferenceReason,
+    db: DbSession = Depends(get_db),
+    user: User = Depends(require_user),
+):
+    reference = _get_reference_or_404(db, reference_id)
+    is_admin = _is_reference_admin(user)
+    reason = payload.reason.strip()
+    if not reason:
+        raise HTTPException(status_code=422, detail="El motivo de cancelación es obligatorio")
+    if is_admin:
+        if reference.status in {"ENVIADO", "CANCELADO"}:
+            raise HTTPException(status_code=409, detail="El registro cerrado requiere una corrección administrativa")
+    else:
+        require_permission("referencias.cancelar_propia", user)
+        if reference.seller_id != user.id:
+            raise HTTPException(status_code=404, detail="Referencia no encontrada")
+        if reference.status != "PENDIENTE":
+            raise HTTPException(status_code=403, detail="Solo se pueden cancelar referencias propias pendientes")
+    previous_status = reference.status
+    reference.status = "CANCELADO"
+    reference.cancellation_reason = reason
+    _record_reference_change(
+        db,
+        reference,
+        user,
+        "CANCELADO",
+        {"motivo": reference.cancellation_reason},
+        previous_status,
+        reference.status,
+    )
+    db.commit()
+    return _reference_payload(reference)
+
+
+@app.post("/api/v1/references/{reference_id}/correction")
+def correct_reference_status(
+    reference_id: str,
+    payload: ReferenceCorrection,
+    db: DbSession = Depends(get_db),
+    user: User = Depends(require_user),
+):
+    require_permission("admin", user)
+    reference = _get_reference_or_404(db, reference_id)
+    reason = payload.reason.strip()
+    if not reason:
+        raise HTTPException(status_code=422, detail="El motivo de corrección es obligatorio")
+    if payload.status == reference.status:
+        raise HTTPException(status_code=422, detail="El estado seleccionado ya está aplicado")
+    previous_status = reference.status
+    reference.status = payload.status
+    if payload.status == "PAGADO" and not reference.paid_at:
+        reference.paid_at = datetime.utcnow()
+    if payload.status == "EN_PROCESO_EMBALAJE":
+        if not reference.carrier or not reference.tracking_number:
+            raise HTTPException(status_code=422, detail="Captura paquetería y guía antes de corregir a embalaje")
+        reference.packed_at = reference.packed_at or datetime.utcnow()
+    if payload.status == "ENVIADO":
+        if not reference.carrier or not reference.tracking_number:
+            raise HTTPException(status_code=422, detail="Captura paquetería y guía antes de corregir a Enviado")
+        reference.shipped_at = reference.shipped_at or datetime.utcnow()
+    if payload.status == "CANCELADO":
+        reference.cancellation_reason = reason
+    _record_reference_change(
+        db,
+        reference,
+        user,
+        "CORRECCION_ADMIN",
+        {"motivo": reason},
+        previous_status,
+        reference.status,
+    )
+    db.commit()
+    return _reference_payload(reference)
+
+
+@app.post("/api/v1/references/{reference_id}/proofs", status_code=201)
+async def upload_reference_proof(
+    reference_id: str,
+    file: UploadFile = File(...),
+    db: DbSession = Depends(get_db),
+    user: User = Depends(require_user),
+):
+    require_permission("referencias.comprobantes", user)
+    reference = _get_reference_or_404(db, reference_id)
+    content = await file.read(MAX_REFERENCE_PROOF_BYTES + 1)
+    if not content or len(content) > MAX_REFERENCE_PROOF_BYTES:
+        raise HTTPException(status_code=413, detail="El comprobante debe tener un tamaño máximo de 5 MB")
+    extension = Path(file.filename or "").suffix.lower()
+    signatures = {
+        ".pdf": (b"%PDF-", "application/pdf"),
+        ".png": (b"\x89PNG\r\n\x1a\n", "image/png"),
+        ".jpg": (b"\xff\xd8\xff", "image/jpeg"),
+        ".jpeg": (b"\xff\xd8\xff", "image/jpeg"),
+    }
+    if extension not in signatures or not content.startswith(signatures[extension][0]):
+        raise HTTPException(status_code=415, detail="Solo se permiten comprobantes PDF, JPG o PNG válidos")
+    REFERENCE_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    proof_id = str(uuid.uuid4())
+    stored_path = REFERENCE_UPLOAD_DIR / f"{proof_id}{extension}"
+    stored_path.write_bytes(content)
+    proof = ReferencePaymentProof(
+        id=proof_id,
+        reference_id=reference.id,
+        stored_path=str(stored_path.resolve()),
+        original_name=Path(file.filename or f"comprobante{extension}").name[:255],
+        content_type=signatures[extension][1],
+        file_size=len(content),
+        created_by=user.id,
+    )
+    db.add(proof)
+    _record_reference_change(db, reference, user, "COMPROBANTE_AGREGADO", {"nombre": proof.original_name})
+    try:
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        stored_path.unlink(missing_ok=True)
+        raise
+    return {"id": proof.id, "original_name": proof.original_name, "created_at": proof.created_at.isoformat()}
+
+
+@app.get("/api/v1/references/{reference_id}/proofs/{proof_id}")
+def download_reference_proof(
+    reference_id: str,
+    proof_id: str,
+    db: DbSession = Depends(get_db),
+    user: User = Depends(require_user),
+):
+    require_permission("referencias.comprobantes", user)
+    proof = (
+        db.query(ReferencePaymentProof)
+        .filter(
+            ReferencePaymentProof.id == proof_id,
+            ReferencePaymentProof.reference_id == reference_id,
+        )
+        .first()
+    )
+    if not proof:
+        raise HTTPException(status_code=404, detail="Comprobante no encontrado")
+    path = Path(proof.stored_path).resolve()
+    if not path.is_relative_to(REFERENCE_UPLOAD_DIR.resolve()) or not path.is_file():
+        raise HTTPException(status_code=404, detail="El archivo del comprobante no está disponible")
+    return FileResponse(path, media_type=proof.content_type, filename=proof.original_name)

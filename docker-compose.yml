@@ -5,6 +5,11 @@ services:
       POSTGRES_DB: laitled
       POSTGRES_USER: laitled
       POSTGRES_PASSWORD: laitled
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U laitled -d laitled"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
     volumes:
       - postgres_data:/var/lib/postgresql/data
     ports:
@@ -15,16 +20,27 @@ services:
     environment:
       DATABASE_URL: postgresql://laitled:laitled@postgres:5432/laitled
       UPLOAD_DIR: /data/uploads
+      APP_URL: ${APP_URL:-http://localhost:5173}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      SMTP_USE_SSL: ${SMTP_USE_SSL:-false}
+      SMTP_STARTTLS: ${SMTP_STARTTLS:-true}
     volumes:
       - upload_data:/data/uploads
     ports:
       - "8000:8000"
     depends_on:
-      - postgres
+      postgres:
+        condition: service_healthy
 
   web:
     image: node:22-alpine
     working_dir: /app
+    environment:
+      VITE_API_PROXY_TARGET: http://api:8000
     command: sh -c "npm install && npm run dev -- --host 0.0.0.0"
     volumes:
       - ./frontend:/app

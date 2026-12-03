@@ -2,6 +2,7 @@ import uuid
 from datetime import datetime
 
 from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, String, Table, Text, UniqueConstraint
+from sqlalchemy import Index, Numeric, text
 from sqlalchemy.orm import relationship
 
 from .database import Base
@@ -28,7 +29,9 @@ class User(Base):
     id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
     username = Column(String, unique=True, nullable=False)
     full_name = Column(String, nullable=False)
+    email = Column(String, nullable=True)
     password_hash = Column(String, nullable=False)
+    must_change_password = Column(Boolean, nullable=False, default=False)
     active = Column(Boolean, nullable=False, default=True)
     created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
     roles = relationship("Role", secondary=user_roles, back_populates="users")
@@ -119,3 +122,88 @@ class ReconRunResult(Base):
     reason = Column(Text, nullable=True)
     package_details = Column(Text, nullable=True)
     export_details = Column(Text, nullable=True)
+
+
+class ReferenceCounter(Base):
+    __tablename__ = "references_counters"
+
+    year = Column(Integer, primary_key=True)
+    value = Column(Integer, nullable=False, default=0)
+
+
+class ShippingReference(Base):
+    __tablename__ = "references_records"
+    __table_args__ = (
+        Index(
+            "uq_references_active_origin_sale",
+            "origin",
+            "sale_number",
+            unique=True,
+            sqlite_where=text("status NOT IN ('ENVIADO', 'CANCELADO')"),
+            postgresql_where=text("status NOT IN ('ENVIADO', 'CANCELADO')"),
+        ),
+    )
+
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    reference_code = Column(String(30), nullable=False, unique=True, index=True)
+    origin = Column(String(40), nullable=False, index=True)
+    sale_number = Column(String(60), nullable=False)
+    quote_number = Column(String(60), nullable=False)
+    amount = Column(Numeric(10, 2), nullable=False)
+    currency = Column(String(3), nullable=False, default="MXN")
+    postal_code = Column(String(10), nullable=True)
+    street = Column(String(160), nullable=True)
+    exterior_number = Column(String(40), nullable=True)
+    interior_number = Column(String(40), nullable=True)
+    neighborhood = Column(String(120), nullable=True)
+    municipality = Column(String(120), nullable=True)
+    state = Column(String(120), nullable=True)
+    address_references = Column(Text, nullable=True)
+    customer_name = Column(String(120), nullable=True)
+    seller_id = Column(String, ForeignKey("core_users.id"), nullable=False, index=True)
+    status = Column(String(30), nullable=False, default="PENDIENTE", index=True)
+    paid_at = Column(DateTime, nullable=True)
+    carrier = Column(String(60), nullable=True)
+    tracking_number = Column(String(60), nullable=True)
+    packed_at = Column(DateTime, nullable=True)
+    shipped_at = Column(DateTime, nullable=True)
+    cancellation_reason = Column(Text, nullable=True)
+    created_by = Column(String, ForeignKey("core_users.id"), nullable=False)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+    seller = relationship("User", foreign_keys=[seller_id])
+
+
+class ReferenceChange(Base):
+    __tablename__ = "references_changes"
+
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    reference_id = Column(String, ForeignKey("references_records.id"), nullable=False, index=True)
+    user_id = Column(String, ForeignKey("core_users.id"), nullable=False)
+    action = Column(String(40), nullable=False)
+    previous_status = Column(String(30), nullable=True)
+    new_status = Column(String(30), nullable=True)
+    detail = Column(Text, nullable=False, default="")
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+
+class ReferencePaymentProof(Base):
+    __tablename__ = "references_payment_proofs"
+
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    reference_id = Column(String, ForeignKey("references_records.id"), nullable=False, index=True)
+    stored_path = Column(String(500), nullable=False)
+    original_name = Column(String(255), nullable=False)
+    content_type = Column(String(100), nullable=False)
+    file_size = Column(Integer, nullable=False)
+    created_by = Column(String, ForeignKey("core_users.id"), nullable=False)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+
+class ReferenceCatalog(Base):
+    __tablename__ = "references_catalog"
+
+    key = Column(String(60), primary_key=True)
+    value = Column(Text, nullable=False)
+    updated_by = Column(String, ForeignKey("core_users.id"), nullable=True)
+    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow)

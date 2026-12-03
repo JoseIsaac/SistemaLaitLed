@@ -1,16 +1,33 @@
 import React, { useEffect, useState } from "react";
 import ReactDOM from "react-dom/client";
+import References from "./References";
 import "./styles.css";
 
-const API = "http://localhost:8000";
+const API = "";
 
 type User = {
   id: string;
   username: string;
   full_name: string;
+  email: string;
   active: boolean;
+  must_change_password: boolean;
   roles: { id: string; name: string }[];
   permissions: string[];
+};
+
+type Role = {
+  id: string;
+  name: string;
+  permissions: string[];
+};
+
+type PermissionModule = {
+  id: string;
+  name: string;
+  admin_only: boolean;
+  actions: { id: "access" | "read" | "write"; label: string }[];
+  specific_permissions: { id: string; label: string }[];
 };
 
 type Batch = {
@@ -76,6 +93,42 @@ type MarketplaceStatusRule = {
   row_count: number;
 };
 
+function userIsAdmin(user: User): boolean {
+  return user.permissions.includes("admin")
+    || user.roles.some((role) => ["admin", "administrador"].includes(role.name.toLowerCase()));
+}
+
+function hasModulePermission(user: User, moduleId: string, action: "access" | "read" | "write"): boolean {
+  if (userIsAdmin(user)) return true;
+
+  const permissions = new Set(user.permissions);
+  const levels = action === "access"
+    ? ["access", "read", "write"]
+    : action === "read"
+      ? ["read", "write"]
+      : ["write"];
+  if (levels.some((level) => permissions.has(`module.${moduleId}.${level}`))) return true;
+
+  if (moduleId === "cruce") {
+    const legacy = action === "access"
+      ? ["cargas.ver", "cargas.subir", "cruce.ver"]
+      : action === "read"
+        ? ["cargas.ver", "cruce.ver"]
+        : ["cargas.subir", "cruce.ver"];
+    return legacy.some((permission) => permissions.has(permission));
+  }
+  if (moduleId === "referencias") {
+    if (action === "access") {
+      return [...permissions].some((permission) => permission.startsWith("referencias."));
+    }
+    const legacy = action === "read"
+      ? ["referencias.ver_propias", "referencias.ver_todas", "referencias.ver_operacion", "referencias.historico"]
+      : ["referencias.crear", "referencias.editar_propia"];
+    return legacy.some((permission) => permissions.has(permission));
+  }
+  return false;
+}
+
 function marketplaceStatusAction(value: string): MarketplaceStatusAction | null {
   switch (value) {
     case "unconfigured":
@@ -96,6 +149,19 @@ function marketplaceStatusRulesChanged(
   const savedActions = new Map(saved.map((rule) => [rule.id, rule.action]));
   return current.some((rule) => savedActions.get(rule.id) !== rule.action);
 }
+
+class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly code?: string,
+    readonly details?: Record<string, unknown>,
+  ) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
 async function api(path: string, options: RequestInit = {}) {
   const token = localStorage.getItem("laitled_token");
   const response = await fetch(`${API}${path}`, {
@@ -107,14 +173,31 @@ async function api(path: string, options: RequestInit = {}) {
     },
   });
   const body = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(body.detail || "Ocurrió un error");
+  if (!response.ok) {
+    const detail: unknown = body.detail;
+    const details = detail && typeof detail === "object"
+      ? detail as Record<string, unknown>
+      : undefined;
+    const message = typeof detail === "string"
+      ? detail
+      : typeof details?.message === "string"
+        ? details.message
+        : "Ocurrió un error";
+    throw new ApiError(
+      message,
+      response.status,
+      typeof details?.code === "string" ? details.code : undefined,
+      details,
+    );
+  }
   return body;
 }
 
 function Login({ onLogin }: { onLogin: (user: User) => void }) {
   const [username, setUsername] = useState("admin");
-  const [password, setPassword] = useState("admin123");
+  const [password, setPassword] = useState("");
   const [error, setError] = useState("");
+  const [showForgotMessage, setShowForgotMessage] = useState(false);
 
   async function submitLogin(event: React.FormEvent) {
     event.preventDefault();
@@ -134,12 +217,92 @@ function Login({ onLogin }: { onLogin: (user: User) => void }) {
   return (
     <main className="login-page">
       <form className="login-card" onSubmit={submitLogin}>
-        <div className="brand">LAITLED</div>
+        <img className="brand-logo login-logo" src="/images/laitled-logo.png" alt="LAIT-LED, dedicados a iluminar el mundo" />
         <h1>Iniciar sesión</h1>
         {error && <div className="alert error">{error}</div>}
         <label>Usuario<input value={username} onChange={(event) => setUsername(event.target.value)} required /></label>
         <label>Contraseña<input type="password" value={password} onChange={(event) => setPassword(event.target.value)} required /></label>
         <button type="submit">Entrar</button>
+        <button className="text-button" type="button" onClick={() => setShowForgotMessage(true)}>
+          Olvidé mi contraseña
+        </button>
+        {showForgotMessage && (
+          <p className="login-help" role="status">Contactate con el administrador.</p>
+        )}
+      </form>
+    </main>
+  );
+}
+
+function TemporaryPasswordChange({
+  user,
+  onComplete,
+}: {
+  user: User;
+  onComplete: (user: User) => void;
+}) {
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
+
+  async function submit(event: React.FormEvent) {
+    event.preventDefault();
+    setError("");
+    if (newPassword !== confirmPassword) {
+      setError("Las contraseñas no coinciden.");
+      return;
+    }
+    setSaving(true);
+    try {
+      const updatedUser = await api("/api/v1/auth/change-password", {
+        method: "POST",
+        body: JSON.stringify({ new_password: newPassword }),
+      });
+      onComplete(updatedUser);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <main className="login-page">
+      <form className="login-card" onSubmit={submit}>
+        <img className="brand-logo login-logo" src="/images/laitled-logo.png" alt="LAIT-LED, dedicados a iluminar el mundo" />
+        <h1>Cambia tu contraseña</h1>
+        <p className="login-help">
+          Hola {user.full_name}. Para continuar, crea una contraseña nueva de al menos 12 caracteres.
+        </p>
+        {error && <div className="alert error">{error}</div>}
+        <label>
+          Nueva contraseña
+          <input
+            type="password"
+            value={newPassword}
+            onChange={(event) => setNewPassword(event.target.value)}
+            minLength={12}
+            maxLength={72}
+            autoComplete="new-password"
+            required
+          />
+        </label>
+        <label>
+          Confirma la contraseña
+          <input
+            type="password"
+            value={confirmPassword}
+            onChange={(event) => setConfirmPassword(event.target.value)}
+            minLength={12}
+            maxLength={72}
+            autoComplete="new-password"
+            required
+          />
+        </label>
+        <button type="submit" disabled={saving}>
+          {saving ? "Guardando..." : "Guardar contraseña"}
+        </button>
       </form>
     </main>
   );
@@ -173,12 +336,16 @@ function PackageProducts({ details }: { details: PackageProduct[] | null }) {
     </div>
   );
 }
+
 function App() {
   const [user, setUser] = useState<User | null>(null);
-  const [page, setPage] = useState("cruce");
+  const [page, setPage] = useState("dashboard");
   const [batches, setBatches] = useState<Batch[]>([]);
   const [users, setUsers] = useState<User[]>([]);
-  const [roles, setRoles] = useState<{ id: string; name: string; permissions: string[] }[]>([]);
+  const [roles, setRoles] = useState<Role[]>([]);
+  const [permissionModules, setPermissionModules] = useState<PermissionModule[]>([]);
+  const [rolePermissionDrafts, setRolePermissionDrafts] = useState<Record<string, string[]>>({});
+  const [savingRoleId, setSavingRoleId] = useState<string | null>(null);
   const [message, setMessage] = useState("");
   const [runNotice, setRunNotice] = useState("");
   const [isRunRunning, setIsRunRunning] = useState(false);
@@ -186,9 +353,12 @@ function App() {
   const [editingUser, setEditingUser] = useState<User | null>(null);
   const [formUsername, setFormUsername] = useState("");
   const [formFullName, setFormFullName] = useState("");
-  const [formPassword, setFormPassword] = useState("");
+  const [formEmail, setFormEmail] = useState("");
   const [formRoleIds, setFormRoleIds] = useState<string[]>([]);
   const [formActive, setFormActive] = useState(true);
+  const [userFormNotice, setUserFormNotice] = useState("");
+  const [userFormNoticeType, setUserFormNoticeType] = useState<"success" | "error">("success");
+  const [isResettingUserPassword, setIsResettingUserPassword] = useState(false);
   const [runs, setRuns] = useState<ReconRun[]>([]);
   const [selectedMlBatch, setSelectedMlBatch] = useState("");
   const [selectedOdooBatch, setSelectedOdooBatch] = useState("");
@@ -198,6 +368,8 @@ function App() {
   const [marketplaceStatusRules, setMarketplaceStatusRules] = useState<MarketplaceStatusRule[]>([]);
   const [savedMarketplaceStatusRules, setSavedMarketplaceStatusRules] = useState<MarketplaceStatusRule[]>([]);
   const [isSavingMarketplaceStatusRules, setIsSavingMarketplaceStatusRules] = useState(false);
+  const [pendingNavigationPage, setPendingNavigationPage] = useState<string | null>(null);
+  const [navigationSaveError, setNavigationSaveError] = useState("");
   const [newResultsPage, setNewResultsPage] = useState(1);
   const [specialResultsPage, setSpecialResultsPage] = useState(1);
   const [matchedResultsPage, setMatchedResultsPage] = useState(1);
@@ -212,7 +384,28 @@ function App() {
   const [nonComparableSaleSearch, setNonComparableSaleSearch] = useState("");
   const [pendingSaleSearch, setPendingSaleSearch] = useState("");
 
-  const isAdmin = user?.permissions.includes("admin");
+  const isAdmin = user ? userIsAdmin(user) : false;
+  const canAccessCruce = user ? hasModulePermission(user, "cruce", "access") : false;
+  const canReadCruce = user ? hasModulePermission(user, "cruce", "read") : false;
+  const canReadAllCruceData = Boolean(
+    isAdmin
+    || user?.permissions.includes("module.cruce.read")
+    || user?.permissions.includes("module.cruce.write")
+  );
+  const canUploadBatches = Boolean(
+    isAdmin
+    || user?.permissions.includes("module.cruce.write")
+    || user?.permissions.includes("cargas.subir")
+  );
+  const canManageRuns = Boolean(
+    isAdmin
+    || user?.permissions.includes("module.cruce.write")
+    || user?.permissions.includes("cruce.ver")
+  );
+  const canAccessReferences = user ? hasModulePermission(user, "referencias", "access") : false;
+  const canAccessConfiguration = user ? hasModulePermission(user, "configuracion", "access") : false;
+  const canReadConfiguration = user ? hasModulePermission(user, "configuracion", "read") : false;
+  const canWriteConfiguration = user ? hasModulePermission(user, "configuracion", "write") : false;
   const newRunResults = runResults.filter((result) => result.category === "new");
   const selectedExportResultIdSet = new Set(selectedExportResultIds);
   const selectedNewRunResults = newRunResults.filter((result) => selectedExportResultIdSet.has(result.id));
@@ -263,6 +456,71 @@ function App() {
   ).length;
   const configuredMarketplaceStatusCount = marketplaceStatusRules.length - unconfiguredMarketplaceStatusCount;
 
+  function updateRolePermissionDraft(
+    roleId: string,
+    module: PermissionModule,
+    permissionId: string,
+    checked: boolean,
+  ) {
+    setRolePermissionDrafts((current) => {
+      const permissions = new Set(current[roleId] ?? []);
+      const moduleId = module.id;
+      const modulePrefix = `module.${moduleId}.`;
+      const accessPermission = `${modulePrefix}access`;
+      const readPermission = `${modulePrefix}read`;
+      const writePermission = `${modulePrefix}write`;
+      if (permissionId === accessPermission || permissionId === readPermission || permissionId === writePermission) {
+        if (checked) {
+          permissions.add(permissionId);
+          if (permissionId === readPermission || permissionId === writePermission) {
+            permissions.add(accessPermission);
+          }
+          if (permissionId === writePermission) permissions.add(readPermission);
+        } else {
+          permissions.delete(permissionId);
+          if (permissionId === accessPermission) {
+            permissions.delete(readPermission);
+            permissions.delete(writePermission);
+            module.specific_permissions.forEach(({ id }) => permissions.delete(id));
+          }
+          if (permissionId === readPermission) permissions.delete(writePermission);
+        }
+      } else if (checked) {
+        permissions.add(permissionId);
+      } else {
+        permissions.delete(permissionId);
+      }
+      return { ...current, [roleId]: [...permissions].sort() };
+    });
+  }
+
+  async function saveRolePermissions(role: Role) {
+    const draft = rolePermissionDrafts[role.id];
+    if (!draft || role.name.toLowerCase() === "administrador") return;
+    setSavingRoleId(role.id);
+    setMessage("");
+    try {
+      const updated = await api(`/api/v1/roles/${role.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ permissions: draft }),
+      });
+      setRoles((current) => current.map((item) => item.id === role.id ? updated : item));
+      setRolePermissionDrafts((current) => ({ ...current, [role.id]: updated.permissions }));
+      setMessage(`Permisos del rol ${role.name} guardados.`);
+    } catch (err) {
+      setMessage(`No se pudieron guardar los permisos: ${(err as Error).message}`);
+    } finally {
+      setSavingRoleId(null);
+    }
+  }
+
+  function completeLogin(loggedInUser: User) {
+    setPage("dashboard");
+    setMessage("");
+    setUser(loggedInUser);
+  }
+
+  function navigateToPage(nextPage: string) {
     if (nextPage === page) return;
     if (page === "configuracion" && hasUnsavedMarketplaceStatusRules) {
       setNavigationSaveError("");
@@ -272,11 +530,16 @@ function App() {
     setPage(nextPage);
   }
 
+  function discardConfigurationAndNavigate() {
+    if (!pendingNavigationPage) return;
     setMarketplaceStatusRules(savedMarketplaceStatusRules);
     setPendingNavigationPage(null);
     setNavigationSaveError("");
+    setPage(pendingNavigationPage);
   }
 
+  async function saveConfigurationAndNavigate() {
+    if (!pendingNavigationPage) return;
     const error = await saveMarketplaceStatusRules();
     if (error) {
       setNavigationSaveError(error);
@@ -284,16 +547,25 @@ function App() {
     }
     setPendingNavigationPage(null);
     setNavigationSaveError("");
+    setPage(pendingNavigationPage);
   }
 
   async function load() {
     setMessage("");
     setSelectedExportResultIds([]);
     try {
-      if (page === "cruce") {
-        setBatches(await api("/api/v1/batches"));
-        setRuns(await api("/api/v1/runs"));
-        if (isAdmin) {
+      if (page === "cruce" && canReadCruce && user) {
+        setBatches(
+          canReadAllCruceData || user.permissions.includes("cargas.ver")
+            ? await api("/api/v1/batches")
+            : [],
+        );
+        setRuns(
+          canReadAllCruceData || user.permissions.includes("cruce.ver")
+            ? await api("/api/v1/runs")
+            : [],
+        );
+        if (canReadConfiguration) {
           const rules = await api("/api/v1/configuration/marketplace-statuses");
           setMarketplaceStatusRules(rules);
           setSavedMarketplaceStatusRules(rules);
@@ -303,8 +575,18 @@ function App() {
         setUsers(await api("/api/v1/users"));
         setRoles(await api("/api/v1/roles"));
       }
-      if (page === "roles" && isAdmin) setRoles(await api("/api/v1/roles"));
-      if (page === "configuracion" && isAdmin) {
+      if (page === "roles" && isAdmin) {
+        const [nextRoles, modules] = await Promise.all([
+          api("/api/v1/roles"),
+          api("/api/v1/permissions/modules"),
+        ]);
+        setRoles(nextRoles);
+        setPermissionModules(modules);
+        setRolePermissionDrafts(Object.fromEntries(
+          nextRoles.map((role: Role) => [role.id, role.permissions]),
+        ));
+      }
+      if (page === "configuracion" && canReadConfiguration) {
         const rules = await api("/api/v1/configuration/marketplace-statuses");
         setMarketplaceStatusRules(rules);
         setSavedMarketplaceStatusRules(rules);
@@ -373,9 +655,11 @@ function App() {
     setEditingUser(null);
     setFormUsername("");
     setFormFullName("");
-    setFormPassword("");
+    setFormEmail("");
     setFormRoleIds([]);
     setFormActive(true);
+    setUserFormNotice("");
+    setUserFormNoticeType("success");
     setUserFormOpen(true);
   }
 
@@ -383,9 +667,11 @@ function App() {
     setEditingUser(item);
     setFormUsername(item.username);
     setFormFullName(item.full_name);
-    setFormPassword("");
+    setFormEmail(item.email || "");
     setFormRoleIds(item.roles.map((role) => role.id));
     setFormActive(item.active);
+    setUserFormNotice("");
+    setUserFormNoticeType("success");
     setUserFormOpen(true);
   }
 
@@ -399,29 +685,63 @@ function App() {
           body: JSON.stringify({
             username: formUsername,
             full_name: formFullName,
-            password: formPassword || null,
+            email: formEmail,
             role_ids: formRoleIds,
             active: formActive,
           }),
         });
-        setMessage("Usuario actualizado.");
       } else {
         await api("/api/v1/users", {
           method: "POST",
           body: JSON.stringify({
             username: formUsername,
             full_name: formFullName,
-            password: formPassword,
+            email: formEmail,
             role_ids: formRoleIds,
             active: formActive,
           }),
         });
-        setMessage("Usuario creado.");
       }
       setUserFormOpen(false);
       await load();
+      setMessage(editingUser
+        ? "Usuario actualizado."
+        : `Usuario creado. Se enviaron las credenciales temporales a ${formEmail}.`);
     } catch (err) {
+      if (
+        err instanceof ApiError
+        && err.code === "email_delivery_failed"
+        && err.details?.user_created === true
+      ) {
+        setUserFormOpen(false);
+        await load();
+        setMessage(err.message);
+        return;
+      }
       setMessage((err as Error).message);
+    }
+  }
+
+  async function resetUserPassword() {
+    if (!editingUser) return;
+    if (formEmail.trim().toLowerCase() !== editingUser.email.toLowerCase()) {
+      setUserFormNotice("Guarda el correo actualizado antes de generar una contraseña.");
+      setUserFormNoticeType("error");
+      return;
+    }
+    if (!window.confirm(`Se enviará una contraseña temporal a ${editingUser.email}. ¿Continuar?`)) return;
+
+    setIsResettingUserPassword(true);
+    setUserFormNotice("");
+    setUserFormNoticeType("success");
+    try {
+      const result = await api(`/api/v1/users/${editingUser.id}/reset-password`, { method: "POST" });
+      setUserFormNotice(result.message);
+    } catch (err) {
+      setUserFormNotice((err as Error).message);
+      setUserFormNoticeType("error");
+    } finally {
+      setIsResettingUserPassword(false);
     }
   }
 
@@ -614,31 +934,45 @@ function App() {
     }
   }
 
-  if (!user) return <Login onLogin={setUser} />;
+  if (!user) return <Login onLogin={completeLogin} />;
+  if (user.must_change_password) {
+    return <TemporaryPasswordChange user={user} onComplete={setUser} />;
+  }
 
   return (
     <div className="app">
       <aside>
-        <div className="brand">LAITLED</div>
+        <img className="brand-logo sidebar-logo" src="/images/laitled-logo.png" alt="LAIT-LED, dedicados a iluminar el mundo" />
         <nav>
-          <button className={page === "cruce" ? "active" : ""} onClick={() => setPage("cruce")}>Cruce de ventas</button>
-          {isAdmin && <button className={page === "usuarios" ? "active" : ""} onClick={() => setPage("usuarios")}>Usuarios</button>}
-          {isAdmin && <button className={page === "roles" ? "active" : ""} onClick={() => setPage("roles")}>Roles</button>}
-          {isAdmin && <button className={page === "configuracion" ? "active" : ""} onClick={() => setPage("configuracion")}>Configuración</button>}
+          <button className={page === "dashboard" ? "active" : ""} onClick={() => navigateToPage("dashboard")}>Dashboard</button>
+          {canAccessCruce && <button className={page === "cruce" ? "active" : ""} onClick={() => navigateToPage("cruce")}>Cruce de ventas</button>}
+          {canAccessReferences && <button className={page === "referencias" ? "active" : ""} onClick={() => navigateToPage("referencias")}>Referencias</button>}
+          {isAdmin && <button className={page === "usuarios" ? "active" : ""} onClick={() => navigateToPage("usuarios")}>Usuarios</button>}
+          {isAdmin && <button className={page === "roles" ? "active" : ""} onClick={() => navigateToPage("roles")}>Roles</button>}
+          {canAccessConfiguration && <button className={page === "configuracion" ? "active" : ""} onClick={() => navigateToPage("configuracion")}>Configuración</button>}
         </nav>
         <button className="logout" onClick={logout}>Cerrar sesión</button>
       </aside>
       <main>
-        <header><div><strong>{user.full_name}</strong><span>{user.roles.map((role) => role.name).join(", ")}</span></div></header>
+        <header>
+          <img className="app-header-logo" src="/images/laitled-logo.png" alt="LAIT-LED" />
+          <div className="header-user"><strong>{user.full_name}</strong><span>{user.roles.map((role) => role.name).join(", ")}</span></div>
+        </header>
         {message && <div className="alert">{message}</div>}
+
+        {page === "dashboard" && <section className="dashboard-placeholder" aria-label="Dashboard" />}
+        {page === "referencias" && <References user={user} onMessage={setMessage} />}
 
         {page === "cruce" && (
           <section>
             <h1>Cruce de ventas</h1>
-            <div className="cards">
+            {canReadCruce ? (
+              <>
+            {canUploadBatches && <div className="cards">
               <UploadCard title="1. Reporte de Odoo" onFile={(file) => upload("odoo", file)} />
               <UploadCard title="2. Reporte Mercado Libre" onFile={(file) => upload("mercado_libre", file)} />
-            </div>
+            </div>}
+            {canManageRuns && (
             <div className="run-config">
               <h2>Seleccionar archivos para la corrida</h2>
               <div className="run-fields">
@@ -661,11 +995,11 @@ function App() {
                   </select>
                 </label>
               </div>
-              {isAdmin && marketplaceStatusRules.filter((rule) => rule.action === "unconfigured").length > 0 && (
+              {canReadConfiguration && marketplaceStatusRules.filter((rule) => rule.action === "unconfigured").length > 0 && (
                 <div className="alert">
                   Hay {marketplaceStatusRules.filter((rule) => rule.action === "unconfigured").length} variantes de Estado sin configurar.
                   {" "}
-                  <button type="button" className="secondary" onClick={() => setPage("configuracion")}>
+                  <button type="button" className="secondary" onClick={() => navigateToPage("configuracion")}>
                     Ir a Configuración
                   </button>
                 </div>
@@ -675,7 +1009,7 @@ function App() {
                   !selectedMlBatch ||
                   !selectedOdooBatch ||
                   isRunRunning ||
-                  (isAdmin && marketplaceStatusRules.some((rule) => rule.action === "unconfigured"))
+                  (canReadConfiguration && marketplaceStatusRules.some((rule) => rule.action === "unconfigured"))
                 }
                 onClick={configureRun}
               >
@@ -688,6 +1022,7 @@ function App() {
                 </div>
               )}
             </div>
+            )}
             {runNotice && <div className="run-notice" role="status" aria-live="polite">{runNotice}</div>}
 
             <h2>Cargas realizadas</h2>
@@ -704,7 +1039,7 @@ function App() {
                     : "Pendiente"}</td>
                   <td>{Math.round(batch.file_size / 1024)} KB</td>
                   <td>{new Date(batch.created_at).toLocaleString("es-MX")}</td>
-                  <td><button className="danger table-action" onClick={() => deleteBatch(batch)}>Eliminar</button></td>
+                  <td>{canUploadBatches && <button className="danger table-action" onClick={() => deleteBatch(batch)}>Eliminar</button>}</td>
                 </tr>
               ))}</tbody>
             </table>
@@ -723,7 +1058,7 @@ function App() {
                     <td><button className="secondary table-action" onClick={() => toggleRunResults(run.id)}>
                       {selectedRunId === run.id ? "Ocultar" : "Ver resultados"}
                     </button></td>
-                    <td><button className="danger table-action" onClick={() => deleteRun(run)}>Eliminar</button></td>
+                    <td>{canManageRuns && <button className="danger table-action" onClick={() => deleteRun(run)}>Eliminar</button>}</td>
                   </tr>
                 ))}</tbody>
               </table>
@@ -1113,6 +1448,10 @@ function App() {
                 )}
               </div>
             )}
+              </>
+            ) : (
+              <div className="empty-state">No tienes permiso para consultar este módulo.</div>
+            )}
           </section>
         )}
 
@@ -1123,13 +1462,16 @@ function App() {
                 <h1>Configuración</h1>
                 <p className="section-description">Define cómo se tratará cada variante detectada en la columna Estado de Mercado Libre.</p>
               </div>
-              <button
-                onClick={() => { void saveMarketplaceStatusRules(); }}
-                disabled={marketplaceStatusRules.length === 0 || isSavingMarketplaceStatusRules}
-              >
-                {isSavingMarketplaceStatusRules ? "Guardando..." : "Guardar configuración"}
-              </button>
+              {canWriteConfiguration && (
+                <button
+                  onClick={() => { void saveMarketplaceStatusRules(); }}
+                  disabled={marketplaceStatusRules.length === 0 || isSavingMarketplaceStatusRules}
+                >
+                  {isSavingMarketplaceStatusRules ? "Guardando..." : "Guardar configuración"}
+                </button>
+              )}
             </div>
+            {!canReadConfiguration && <div className="empty-state">No tienes permiso para consultar este módulo.</div>}
             <div className="alert">
               Los estados nuevos quedan sin configurar y detienen el cruce hasta que se les asigne una acción.
               Se usa la columna 4 «Estado»; la columna 41 corresponde al estado del domicilio.
@@ -1163,6 +1505,7 @@ function App() {
                           <select
                             className={rule.action === "unconfigured" ? "select-unconfigured" : ""}
                             value={rule.action}
+                            disabled={!canWriteConfiguration}
                             onChange={(event) => {
                               const action = marketplaceStatusAction(event.target.value);
                               if (action) {
@@ -1190,11 +1533,12 @@ function App() {
         {page === "usuarios" && (
           <section>
             <div className="section-heading"><h1>Usuarios</h1><button onClick={openCreateUser}>Alta de usuario</button></div>
-            <table><thead><tr><th>Nombre</th><th>Usuario</th><th>Roles</th><th>Activo</th><th>Acciones</th></tr></thead>
+            <table><thead><tr><th>Nombre</th><th>Usuario</th><th>Correo electrónico</th><th>Roles</th><th>Activo</th><th>Acciones</th></tr></thead>
               <tbody>{users.map((item) => (
                 <tr key={item.id}>
                   <td>{item.full_name}</td>
                   <td>{item.username}</td>
+                  <td>{item.email || "Sin correo"}</td>
                   <td>{item.roles.map((role) => role.name).join(", ") || "Sin rol"}</td>
                   <td><span className={item.active ? "status active" : "status inactive"}>{item.active ? "Activo" : "Inactivo"}</span></td>
                   <td className="actions">
@@ -1210,7 +1554,22 @@ function App() {
                   <h2>{editingUser ? "Modificar usuario" : "Alta de usuario"}</h2>
                   <label>Nombre completo<input value={formFullName} onChange={(event) => setFormFullName(event.target.value)} required /></label>
                   <label>Usuario<input value={formUsername} onChange={(event) => setFormUsername(event.target.value)} required /></label>
-                  <label>{editingUser ? "Nueva contraseña (opcional)" : "Contraseña"}<input type="password" value={formPassword} onChange={(event) => setFormPassword(event.target.value)} required={!editingUser} /></label>
+                  <label>Correo electrónico<input type="email" value={formEmail} onChange={(event) => setFormEmail(event.target.value)} required /></label>
+                  {userFormNotice && (
+                    <div className={`alert ${userFormNoticeType === "error" ? "error" : ""}`} role="status">
+                      {userFormNotice}
+                    </div>
+                  )}
+                  {editingUser && (
+                    <button
+                      type="button"
+                      className="secondary"
+                      onClick={() => { void resetUserPassword(); }}
+                      disabled={isResettingUserPassword}
+                    >
+                      {isResettingUserPassword ? "Generando y enviando..." : "Generar nueva contraseña y enviar correo"}
+                    </button>
+                  )}
                   <fieldset>
                     <legend>Roles</legend>
                     {roles.map((role) => (
@@ -1237,13 +1596,102 @@ function App() {
 
         {page === "roles" && (
           <section>
-            <h1>Roles</h1>
-            <table><thead><tr><th>Nombre</th><th>Permisos</th></tr></thead>
-              <tbody>{roles.map((role) => <tr key={role.id}><td>{role.name}</td><td>{role.permissions.join(", ")}</td></tr>)}</tbody>
-            </table>
+            <div className="section-heading">
+              <div>
+                <h1>Roles</h1>
+                <p className="section-description">Configura acceso, consulta y escritura generales por módulo. Escritura implica consulta y acceso; los permisos específicos conservan su alcance por acción.</p>
+              </div>
+            </div>
+            {roles.map((role) => {
+              const draft = rolePermissionDrafts[role.id] ?? role.permissions;
+              const isAdministrativeRole = role.permissions.includes("admin")
+                || ["admin", "administrador"].includes(role.name.toLowerCase());
+              return (
+                <article className="role-permission-card" key={role.id}>
+                  <div className="section-heading">
+                    <h2>{role.name}</h2>
+                    {!isAdministrativeRole && (
+                      <button
+                        onClick={() => { void saveRolePermissions(role); }}
+                        disabled={savingRoleId === role.id}
+                      >
+                        {savingRoleId === role.id ? "Guardando..." : "Guardar permisos"}
+                      </button>
+                    )}
+                  </div>
+                  {isAdministrativeRole ? (
+                    <p className="section-description">Administrador conserva acceso completo a todos los módulos.</p>
+                  ) : (
+                    <div className="role-module-grid">
+                      {permissionModules.map((module) => (
+                        <fieldset className="role-module" key={module.id}>
+                          <legend>{module.name}</legend>
+                          {module.admin_only ? (
+                            <p className="section-description">Acceso reservado a Administrador.</p>
+                          ) : (
+                            <>
+                              <div className="role-module-actions">
+                                {module.actions.map((action) => {
+                                  const permissionId = `module.${module.id}.${action.id}`;
+                                  return (
+                                    <label className="check" key={permissionId}>
+                                      <input
+                                        type="checkbox"
+                                        checked={draft.includes(permissionId)
+                                          || (action.id === "access" && (
+                                            draft.includes(`module.${module.id}.read`)
+                                            || draft.includes(`module.${module.id}.write`)
+                                          ))
+                                          || (action.id === "read" && draft.includes(`module.${module.id}.write`))}
+                                        disabled={savingRoleId === role.id}
+                                        onChange={(event) => updateRolePermissionDraft(
+                                          role.id,
+                                          module,
+                                          permissionId,
+                                          event.target.checked,
+                                        )}
+                                      />
+                                      {action.label}
+                                    </label>
+                                  );
+                                })}
+                              </div>
+                              {module.specific_permissions.length > 0 && (
+                                <details className="role-specific-permissions">
+                                  <summary>Permisos específicos</summary>
+                                  <div className="role-module-actions">
+                                    {module.specific_permissions.map((permission) => (
+                                      <label className="check" key={permission.id}>
+                                        <input
+                                          type="checkbox"
+                                          checked={draft.includes(permission.id)}
+                                          disabled={savingRoleId === role.id}
+                                          onChange={(event) => updateRolePermissionDraft(
+                                            role.id,
+                                            module,
+                                            permission.id,
+                                            event.target.checked,
+                                          )}
+                                        />
+                                        {permission.label}
+                                      </label>
+                                    ))}
+                                  </div>
+                                </details>
+                              )}
+                            </>
+                          )}
+                        </fieldset>
+                      ))}
+                    </div>
+                  )}
+                </article>
+              );
+            })}
           </section>
         )}
       </main>
+      {pendingNavigationPage && (
         <div
           className="modal-backdrop"
           role="presentation"
@@ -1252,8 +1700,11 @@ function App() {
           <div className="modal" role="dialog" aria-modal="true" aria-labelledby="unsaved-config-title">
             <h2 id="unsaved-config-title">Cambios sin guardar</h2>
             <p>La configuración de estados tiene cambios pendientes. ¿Deseas guardarlos antes de cambiar de módulo?</p>
+            {navigationSaveError && <div className="alert error">{navigationSaveError}</div>}
             <div className="modal-actions">
+              <button type="button" className="secondary" onClick={discardConfigurationAndNavigate} disabled={isSavingMarketplaceStatusRules}>Salir sin guardar</button>
               <button type="button" className="secondary" onClick={() => { setPendingNavigationPage(null); setNavigationSaveError(""); }} disabled={isSavingMarketplaceStatusRules}>Seguir editando</button>
+              <button type="button" onClick={() => { void saveConfigurationAndNavigate(); }} disabled={isSavingMarketplaceStatusRules}>Guardar y salir</button>
             </div>
           </div>
         </div>
