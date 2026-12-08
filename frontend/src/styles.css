@@ -27,6 +27,21 @@ section { padding: 32px; }
 .cards { display: grid; grid-template-columns: repeat(2, minmax(220px, 1fr)); gap: 16px; margin: 24px 0 32px; }
 .upload-card { min-height: 150px; border: 2px dashed #b9c6e0; background: white; border-radius: 12px; padding: 24px; align-content: center; cursor: pointer; }
 .upload-card span { color: #758096; }
+.upload-card-disabled { cursor: wait; }
+.upload-progress { display: grid; gap: 8px; }
+.upload-progress-heading, .upload-elapsed-time { display: flex; align-items: center; gap: 8px; }
+.upload-progress-heading { justify-content: space-between; color: #294b8f; font-size: 14px; }
+.upload-elapsed-time { flex: 0 0 auto; font-variant-numeric: tabular-nums; }
+.upload-elapsed-time .clock-loader { width: 20px; height: 20px; flex-basis: 20px; }
+.upload-elapsed-time .clock-loader::before, .upload-elapsed-time .clock-loader::after { left: 7px; bottom: 8px; }
+.upload-elapsed-time .clock-loader::before { height: 5px; }
+.upload-elapsed-time .clock-loader::after { height: 7px; }
+.upload-filename { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+.upload-progress-track { height: 10px; overflow: hidden; border-radius: 999px; background: #e8edf6; }
+.upload-progress-fill { height: 100%; border-radius: inherit; background: #3155b7; transition: width 180ms ease; }
+.upload-progress-fill.indeterminate { width: 38%; animation: upload-progress-indeterminate 1.2s ease-in-out infinite; }
+.upload-progress-percent { text-align: right; color: #647084; font-size: 12px; font-variant-numeric: tabular-nums; }
+@keyframes upload-progress-indeterminate { from { transform: translateX(-110%); } to { transform: translateX(280%); } }
 .alert { margin: 16px 32px; background: #edf3ff; border: 1px solid #b8c8f0; padding: 12px; border-radius: 8px; }
 .alert.error { margin: 0; color: #9b2c2c; background: #fff1f1; border-color: #fecaca; }
 table { width: 100%; border-collapse: collapse; background: white; border-radius: 10px; overflow: hidden; }
@@ -46,6 +61,14 @@ th { background: #f8fafc; }
 .status.inactive { background: #fee2e2; color: #991b1b; }
 .modal-backdrop { position: fixed; inset: 0; z-index: 10; display: grid; place-items: center; background: #10182880; padding: 20px; }
 .modal { width: min(480px, 100%); max-height: calc(100vh - 40px); overflow: auto; display: grid; gap: 16px; background: white; border-radius: 12px; padding: 24px; box-shadow: 0 20px 60px #10182866; }
+.export-blocking-overlay { position: fixed; inset: 0; z-index: 100; display: grid; place-items: center; padding: 24px; background: #10182899; cursor: progress; }
+.export-blocking-message { width: min(440px, 100%); display: grid; justify-items: center; gap: 16px; padding: 32px; border-radius: 14px; background: white; box-shadow: 0 20px 60px #10182866; text-align: center; }
+.export-blocking-message .clock-loader { width: 48px; height: 48px; flex-basis: 48px; }
+.export-blocking-message .clock-loader::before, .export-blocking-message .clock-loader::after { left: 21px; bottom: 21px; }
+.export-blocking-message .clock-loader::before { height: 11px; }
+.export-blocking-message .clock-loader::after { height: 16px; }
+.export-blocking-message strong { color: #294b8f; font-size: 18px; }
+.export-blocking-message span:last-child { color: #647084; line-height: 1.5; }
 .modal .alert { margin: 0; }
 .modal fieldset { border: 1px solid #ccd3df; border-radius: 8px; display: grid; gap: 8px; }
 .modal .check { display: flex; grid-template-columns: none; align-items: center; gap: 8px; font-weight: 500; }
@@ -68,6 +91,13 @@ button:disabled { background: #aab4c5; cursor: not-allowed; }
 .table-scroll { overflow-x: auto; }
 .sale-search { display: flex; flex-direction: column; gap: 6px; min-width: 150px; }
 .sale-search input { min-width: 150px; width: 100%; padding: 7px 9px; box-sizing: border-box; }
+.sale-date-filter { display: grid; gap: 6px; min-width: 190px; }
+.sale-date-filter strong { font-weight: 600; }
+.sale-date-range { display: grid; grid-template-columns: repeat(2, minmax(120px, 1fr)); gap: 6px; }
+.sale-date-range label { gap: 4px; color: #647084; font-size: 12px; font-weight: 500; }
+.sale-date-range input { min-width: 0; width: 100%; padding: 6px; font-size: 12px; }
+.export-status-filter { display: grid; gap: 6px; min-width: 170px; }
+.export-status-filter select { padding: 7px 9px; }
 .package-products { display: grid; gap: 6px; margin-top: 6px; max-width: 280px; }
 .package-badge { width: fit-content; padding: 3px 8px; border-radius: 999px; background: #edf3ff; color: #294b8f; font-size: 12px; font-weight: 700; }
 .package-products details { font-size: 13px; }
@@ -77,6 +107,10 @@ button:disabled { background: #aab4c5; cursor: not-allowed; }
 .package-products small { color: #647084; }
 .run-results { margin-top: 20px; padding: 20px; background: white; border: 1px solid #e5e9f0; border-radius: 12px; display: grid; gap: 14px; }
 .run-results h3 { margin: 8px 0 0; }
+.run-results-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+.run-results-heading h3 { margin: 0; }
+.run-results-page-size { display: flex; align-items: center; gap: 8px; color: #647084; font-size: 14px; }
+.run-results-page-size select { width: auto; min-width: 88px; padding: 8px 10px; }
 .run-summary-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
 .run-summary-card { min-height: 84px; padding: 14px 16px; background: white; border: 1px solid #e5e9f0; border-radius: 10px; display: grid; align-content: center; gap: 4px; }
 .run-summary-card strong { color: #172033; font-size: 24px; line-height: 1.2; }

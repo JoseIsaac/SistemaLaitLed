@@ -146,7 +146,15 @@ function initialCatalog(): Catalog {
   };
 }
 
-export default function References({ user, onMessage }: { user: ReferencesUser; onMessage: (message: string) => void }) {
+export default function References({
+  user,
+  onMessage,
+  onError,
+}: {
+  user: ReferencesUser;
+  onMessage: (message: string) => void;
+  onError: (message: string) => void;
+}) {
   const admin = isAdmin(user);
   const permissions = new Set(user.permissions);
   const canWriteModule = permissions.has("module.referencias.write");
@@ -215,7 +223,7 @@ export default function References({ user, onMessage }: { user: ReferencesUser; 
   }, [admin, canSeeAll, isWarehouse, permissions]);
 
   function reportError(error: unknown) {
-    onMessage(error instanceof Error ? error.message : "Ocurrió un error inesperado");
+    onError(error instanceof Error ? error.message : "Ocurrió un error inesperado");
   }
 
   async function loadCatalog() {

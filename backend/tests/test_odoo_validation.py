@@ -29,7 +29,7 @@ class OdooValidationTests(unittest.TestCase):
             result = validate_odoo_report(path)
             self.assertEqual(result["row_count"], 1)
             self.assertEqual(result["ml_sale_number_count"], 1)
-            self.assertEqual(read_odoo_match_rows(path), [("2000012345", 125)])
+            self.assertEqual(read_odoo_match_rows(path), [("2000012345", 125, "2026-11-17 10:00:00")])
         finally:
             path.unlink(missing_ok=True)
 

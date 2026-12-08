@@ -6,18 +6,21 @@ import os
 import re
 import secrets
 import shutil
+import tempfile
 import uuid
 import unicodedata
 from datetime import datetime, timedelta
 from datetime import date
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_FLOOR, ROUND_HALF_UP
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.background import BackgroundTask
 from fastapi.responses import StreamingResponse
 from fastapi.responses import FileResponse
 from openpyxl import Workbook, load_workbook
+from openpyxl.cell import WriteOnlyCell
 from passlib.context import CryptContext
 from sqlalchemy import func
 from sqlalchemy import inspect, text
@@ -33,6 +36,7 @@ from .mailer import MailDeliveryError, MailerConfigurationError, send_temporary_
 from .models import (
     AuditLog,
     BatchStatusVariant,
+    ExportedSale,
     ImportBatch,
     MercadoLibreStatusRule,
     ReconRun,
@@ -80,6 +84,7 @@ LEGACY_USER_EMAIL = "joseisaacgarciarivera@gmail.com"
 UPLOAD_DIR = Path(os.getenv("UPLOAD_DIR", "./uploads"))
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(20 * 1024 * 1024)))
+EXPORT_QUERY_BATCH_SIZE = 1000
 REFERENCE_UPLOAD_DIR = UPLOAD_DIR / "references"
 MAX_REFERENCE_PROOF_BYTES = 5 * 1024 * 1024
 REFERENCE_ORIGINS = {
@@ -203,7 +208,6 @@ ODOO_COLUMNS = [
 ]
 
 QUOTATION_COLUMNS = [
-    "Order Reference",
     "Customer*",
     "Order Date",
     "Expiration",
@@ -213,10 +217,12 @@ QUOTATION_COLUMNS = [
     "Order Lines/Unit Price",
     "Order Lines/Taxes",
     "Sales Team",
+    "Vendedor",
     "Almacén",
     "Uso",
     "Lista de precios",
     "Customer Reference",
+    "Comprador de ML",
     "Tags",
     "Numero de Venta ML",
 ]
@@ -388,6 +394,103 @@ def add_audit(db: DbSession, user_id: str | None, action: str, detail: str = "")
     db.add(AuditLog(user_id=user_id, action=action, detail=detail))
 
 
+def find_exported_sales(db: DbSession, company_id: str, sale_numbers: list[str]):
+    normalized_numbers = {
+        normalize_sale_number(sale_number)
+        for sale_number in sale_numbers
+        if normalize_sale_number(sale_number)
+    }
+    if not normalized_numbers:
+        return {}
+    rows = []
+    numbers = list(normalized_numbers)
+    for start in range(0, len(numbers), EXPORT_QUERY_BATCH_SIZE):
+        rows.extend(
+            db.query(ExportedSale.sale_number, ExportedSale.exported_at).filter(
+                ExportedSale.company_id == company_id,
+                ExportedSale.sale_number.in_(numbers[start:start + EXPORT_QUERY_BATCH_SIZE]),
+            ).all()
+        )
+    return {sale_number: exported_at for sale_number, exported_at in rows}
+
+
+def load_selected_run_results(
+    db: DbSession,
+    run_id: str,
+    category: str,
+    result_ids: list[str],
+    lock_rows: bool = False,
+):
+    results = []
+    query = db.query(ReconRunResult).filter(
+        ReconRunResult.run_id == run_id,
+        ReconRunResult.category == category,
+    )
+    for start in range(0, len(result_ids), EXPORT_QUERY_BATCH_SIZE):
+        batch_query = query.filter(
+            ReconRunResult.id.in_(result_ids[start:start + EXPORT_QUERY_BATCH_SIZE])
+        )
+        if lock_rows:
+            batch_query = batch_query.with_for_update()
+        results.extend(batch_query.all())
+    return sorted(results, key=lambda item: (item.sale_number or "", item.id))
+
+
+def run_result_category(item: ReconRunResult) -> str:
+    if item.category != "special":
+        return item.category
+    reason = item.reason or ""
+    if reason.startswith("El Total de Mercado Libre no coincide"):
+        return "amount_mismatch"
+    if (
+        reason.startswith("La fila de Mercado Libre no tiene # de venta")
+        or reason.startswith("Uno o más valores de Total (MXN) están vacíos")
+        or reason.startswith("El Total de Odoo está vacío o no es numérico")
+        or reason.startswith("Numero de Venta ML está duplicado")
+    ):
+        return "non_comparable"
+    return item.category
+
+
+def backfill_exported_sales(db: DbSession):
+    existing_sales = {
+        (company_id, sale_number)
+        for company_id, sale_number in db.query(
+            ExportedSale.company_id,
+            ExportedSale.sale_number,
+        ).all()
+    }
+    legacy_exports = db.query(
+        ReconRun.company_id,
+        ReconRunResult.sale_number,
+        ReconRunResult.run_id,
+        ReconRunResult.exported_at,
+    ).join(
+        ReconRun,
+        ReconRun.id == ReconRunResult.run_id,
+    ).filter(
+        ReconRunResult.exported_at.isnot(None),
+        ReconRunResult.sale_number.isnot(None),
+    ).order_by(
+        ReconRunResult.exported_at,
+    ).all()
+    for company_id, sale_number, run_id, exported_at in legacy_exports:
+        sale_number = normalize_sale_number(sale_number)
+        key = (company_id, sale_number)
+        if not sale_number or key in existing_sales:
+            continue
+        db.add(
+            ExportedSale(
+                company_id=company_id,
+                sale_number=sale_number,
+                source_run_id=run_id,
+                exported_at=exported_at,
+            )
+        )
+        existing_sales.add(key)
+    db.commit()
+
+
 def require_user(
     request: Request,
     authorization: str = Header(default="", alias="Authorization"),
@@ -457,6 +560,18 @@ def ensure_recon_export_details_column(database_engine):
         connection.execute(text(f"ALTER TABLE {table_name} ADD COLUMN export_details TEXT"))
 
 
+def ensure_recon_exported_at_column(database_engine):
+    table_name = ReconRunResult.__tablename__
+    inspector = inspect(database_engine)
+    if table_name not in inspector.get_table_names():
+        return
+    columns = {column["name"] for column in inspector.get_columns(table_name)}
+    if "exported_at" in columns:
+        return
+    with database_engine.begin() as connection:
+        connection.execute(text(f"ALTER TABLE {table_name} ADD COLUMN exported_at TIMESTAMP"))
+
+
 def ensure_user_auth_columns(database_engine):
     table_name = User.__tablename__
     inspector = inspect(database_engine)
@@ -488,8 +603,10 @@ def startup():
     ensure_user_auth_columns(engine)
     ensure_recon_package_details_column(engine)
     ensure_recon_export_details_column(engine)
+    ensure_recon_exported_at_column(engine)
     db = SessionLocal()
     try:
+        backfill_exported_sales(db)
         admin_role = db.query(Role).filter(Role.name == "Administrador").first()
         if not admin_role:
             admin_role = Role(name="Administrador", permissions=json.dumps(["admin"]))
@@ -921,10 +1038,12 @@ def read_odoo_match_rows(path: Path):
         positions = {header: index for index, header in enumerate(headers)}
         sale_position = positions["Numero de Venta ML"]
         total_position = positions["Total"]
+        date_position = positions["Fecha de la orden"]
         return [
             (
                 row[sale_position] if sale_position < len(row) else None,
                 row[total_position] if total_position < len(row) else None,
+                serialize_marketplace_date(row[date_position] if date_position < len(row) else None),
             )
             for row in sheet.iter_rows(min_row=2, values_only=True)
             if any(value is not None and str(value).strip() for value in row)
@@ -949,6 +1068,7 @@ def read_mercado_libre_match_rows(path: Path):
         title_position = headers.index("Título de la publicación")
         date_position = headers.index("Fecha de venta")
         shipment_position = headers.index("Identificador de envío")
+        buyer_position = positions["Comprador"]
         suggested_price_position = headers.index(
             "Precio unitario para venta directa / Precio sugerido para reventa (MXN)"
         )
@@ -982,6 +1102,7 @@ def read_mercado_libre_match_rows(path: Path):
                 "title": cells[title_position].value,
                 "order_date": cells[date_position].value,
                 "shipment_id": cells[shipment_position].value,
+                "buyer": normalize_optional_text(cells[buyer_position].value),
                 "suggested_unit_price": cells[suggested_price_position].value,
                 "is_empty": is_empty,
                 "status_fill": fill_color(cells[status_position]),
@@ -1016,6 +1137,7 @@ def read_mercado_libre_match_rows(path: Path):
                     {
                         "order_date": serialize_marketplace_date(source_row["order_date"]),
                         "shipment_id": normalize_optional_text(source_row["shipment_id"]),
+                        "buyer": source_row["buyer"],
                         "reference_sku": line["sku"],
                         "order_lines": [line],
                     },
@@ -1064,6 +1186,7 @@ def read_mercado_libre_match_rows(path: Path):
                 {
                     "order_date": serialize_marketplace_date(source_row["order_date"]),
                     "shipment_id": normalize_optional_text(source_row["shipment_id"]),
+                    "buyer": source_row["buyer"],
                     "reference_sku": normalize_optional_text(source_row["sku"]),
                     "order_lines": package_details,
                 },
@@ -1424,39 +1547,158 @@ def list_run_results(run_id: str, db: DbSession = Depends(get_db), user: User = 
     results = db.query(ReconRunResult).filter(ReconRunResult.run_id == run_id).order_by(
         ReconRunResult.category, ReconRunResult.sale_number
     ).all()
-    def result_category(item: ReconRunResult) -> str:
-        if item.category != "special":
-            return item.category
-        reason = item.reason or ""
-        if reason.startswith("El Total de Mercado Libre no coincide"):
-            return "amount_mismatch"
-        if (
-            reason.startswith("La fila de Mercado Libre no tiene # de venta")
-            or reason.startswith("Uno o más valores de Total (MXN) están vacíos")
-            or reason.startswith("El Total de Odoo está vacío o no es numérico")
-            or reason.startswith("Numero de Venta ML está duplicado")
-        ):
-            return "non_comparable"
-        return item.category
+    previously_exported = find_exported_sales(
+        db,
+        run.company_id,
+        [item.sale_number for item in results if item.category == "new" and item.sale_number],
+    )
 
-    return [
-        {
+    def first_export_line(details):
+        order_lines = details.get("order_lines") if isinstance(details, dict) else None
+        if not isinstance(order_lines, list) or not order_lines or not isinstance(order_lines[0], dict):
+            return None
+        return order_lines[0]
+
+    def read_export_details(item: ReconRunResult):
+        if not item.export_details:
+            return None
+        try:
+            return json.loads(item.export_details)
+        except json.JSONDecodeError as error:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Los detalles de la venta {item.sale_number} no se pueden leer; vuelva a ejecutar el cruce.",
+            ) from error
+
+    def calculated_export_unit_price(item: ReconRunResult, details):
+        if item.category != "new" or not item.export_details or item.ml_total is None:
+            return None
+        order_lines = details.get("order_lines") if isinstance(details, dict) else None
+        if not isinstance(order_lines, list) or not order_lines:
+            return None
+        _, unit_prices = calculate_order_line_unit_prices(
+            item.ml_total,
+            order_lines,
+            item.sale_number,
+        )
+        return float(unit_prices[0])
+
+    def effective_exported_at(item: ReconRunResult):
+        return item.exported_at or previously_exported.get(normalize_sale_number(item.sale_number))
+
+    def serialize_result(item: ReconRunResult):
+        package_details = json.loads(item.package_details) if item.package_details else None
+        export_details = read_export_details(item)
+        first_line = first_export_line(export_details)
+        if package_details:
+            first_product = next(
+                (product for product in package_details if isinstance(product, dict) and product.get("sku")),
+                None,
+            )
+            sku = first_product.get("sku") if first_product else None
+            units = None
+        else:
+            sku = first_line.get("sku") if first_line else None
+            units = first_line.get("units") if first_line else None
+        exported_at = effective_exported_at(item)
+        return {
             "id": item.id,
-            "category": result_category(item),
+            "category": run_result_category(item),
             "sale_number": item.sale_number,
+            "sale_date": normalize_result_date(
+                export_details.get("order_date") if isinstance(export_details, dict) else None
+            ),
+            "sku": sku,
+            "units": units,
             "ml_total": item.ml_total,
             "odoo_total": item.odoo_total,
             "amount_difference": (
                 f"{Decimal(item.ml_total) - Decimal(item.odoo_total):+.2f}"
-                if result_category(item) == "amount_mismatch" and item.ml_total is not None and item.odoo_total is not None
+                if run_result_category(item) == "amount_mismatch" and item.ml_total is not None and item.odoo_total is not None
                 else None
             ),
             "ml_row_count": item.ml_row_count,
             "reason": item.reason,
-            "package_details": json.loads(item.package_details) if item.package_details else None,
+            "package_details": package_details,
+            "exported_at": exported_at.isoformat() if exported_at else None,
+            "export_unit_price": calculated_export_unit_price(item, export_details),
         }
-        for item in results
-    ]
+
+    return [serialize_result(item) for item in results]
+
+
+@app.post("/api/v1/runs/{run_id}/move-to-special")
+def move_run_results_to_special(
+    run_id: str,
+    payload: RunExportRequest,
+    db: DbSession = Depends(get_db),
+    user: User = Depends(require_user),
+):
+    require_module_permission("cruce", "write", user, ("cruce.ver",))
+    run = db.query(ReconRun).filter(ReconRun.id == run_id).first()
+    if not run:
+        raise HTTPException(status_code=404, detail="Corrida no encontrada")
+    if len(payload.result_ids) != len(set(payload.result_ids)):
+        raise HTTPException(status_code=400, detail="La selección contiene registros duplicados.")
+
+    results = []
+    for start in range(0, len(payload.result_ids), EXPORT_QUERY_BATCH_SIZE):
+        results.extend(
+            db.query(ReconRunResult).filter(
+                ReconRunResult.run_id == run_id,
+                ReconRunResult.id.in_(payload.result_ids[start:start + EXPORT_QUERY_BATCH_SIZE]),
+            ).with_for_update().all()
+        )
+    if len(results) != len(payload.result_ids):
+        raise HTTPException(
+            status_code=400,
+            detail="Uno o más registros seleccionados no pertenecen a esta corrida.",
+        )
+    if any(run_result_category(item) == "special" for item in results):
+        raise HTTPException(
+            status_code=409,
+            detail="Uno o más registros ya están en Casos especiales.",
+        )
+    if any(item.exported_at is not None for item in results):
+        raise HTTPException(
+            status_code=409,
+            detail="No se pueden mover a Casos especiales registros que ya fueron exportados.",
+        )
+
+    for item in results:
+        previous_reason = item.reason
+        item.category = "special"
+        item.reason = "Movido manualmente a Casos especiales."
+        if previous_reason:
+            item.reason += f" Motivo anterior: {previous_reason}"
+
+    updated_results = db.query(ReconRunResult).filter(
+        ReconRunResult.run_id == run_id,
+    ).all()
+    counts = {}
+    for item in updated_results:
+        category = run_result_category(item)
+        counts[category] = counts.get(category, 0) + 1
+    summary = json.loads(run.summary or "{}")
+    summary.update({
+        "nuevas": counts.get("new", 0),
+        "coincidencias": counts.get("matched", 0),
+        "sin_cambios": counts.get("matched", 0),
+        "diferencias_importe": counts.get("amount_mismatch", 0),
+        "odoo_sin_ml": counts.get("odoo_only", 0),
+        "casos_especiales": counts.get("special", 0),
+        "no_comparables": counts.get("non_comparable", 0),
+        "pendientes_logisticos": counts.get("pending", 0),
+    })
+    run.summary = json.dumps(summary)
+    add_audit(
+        db,
+        user.id,
+        "runs.move_to_special",
+        f"Corrida {run_id}: {len(results)} registros movidos a Casos especiales",
+    )
+    db.commit()
+    return {"moved": len(results), "summary": summary}
 
 
 @app.post("/api/v1/runs/{run_id}/export")
@@ -1473,32 +1715,164 @@ def export_run(
 
     if len(payload.result_ids) != len(set(payload.result_ids)):
         raise HTTPException(status_code=400, detail="La selección contiene registros duplicados.")
-    results = db.query(ReconRunResult).filter(
-        ReconRunResult.run_id == run_id,
-        ReconRunResult.category == "new",
-        ReconRunResult.id.in_(payload.result_ids),
-    ).order_by(ReconRunResult.sale_number).all()
+    results = load_selected_run_results(
+        db,
+        run_id,
+        "new",
+        payload.result_ids,
+        lock_rows=True,
+    )
     if len(results) != len(payload.result_ids):
         raise HTTPException(
             status_code=400,
             detail="Uno o más registros seleccionados no son ventas nuevas de esta corrida.",
         )
+    if any(item.exported_at is not None for item in results):
+        raise HTTPException(
+            status_code=409,
+            detail="Una o más ventas seleccionadas ya fueron exportadas y no se pueden volver a exportar.",
+        )
+    previously_exported = find_exported_sales(
+        db,
+        run.company_id,
+        [item.sale_number for item in results if item.sale_number],
+    )
+    duplicate_sales = sorted({
+        normalize_sale_number(item.sale_number)
+        for item in results
+        if normalize_sale_number(item.sale_number) in previously_exported
+    })
+    if duplicate_sales:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Las ventas {', '.join(duplicate_sales)} ya fueron exportadas en otra corrida "
+                "y no se pueden volver a exportar."
+            ),
+        )
 
-    workbook = build_quotations_workbook(results)
+    output_path = None
+    try:
+        with tempfile.NamedTemporaryFile(prefix="laitled-export-", suffix=".xlsx", delete=False) as output_file:
+            output_path = Path(output_file.name)
+        workbook = build_quotations_workbook(results, write_only=True)
+        workbook.save(output_path)
+        workbook.close()
+        file_size = output_path.stat().st_size
+        logger.info(
+            "Quotation export created: run_id=%s selected=%d file=%s size=%d",
+            run_id,
+            len(results),
+            str(output_path),
+            file_size,
+        )
+        if file_size <= 0:
+            logger.error(
+                "Quotation export created an empty file: run_id=%s selected=%d",
+                run_id,
+                len(results),
+            )
+
+        exported_at = datetime.utcnow()
+        for item in results:
+            item.exported_at = exported_at
+        db.add_all([
+            ExportedSale(
+                company_id=run.company_id,
+                sale_number=normalize_sale_number(item.sale_number),
+                source_run_id=run_id,
+                exported_at=exported_at,
+            )
+            for item in results
+        ])
+        add_audit(
+            db,
+            user.id,
+            "runs.export",
+            f"Corrida {run_id}: {len(results)} ventas nuevas seleccionadas",
+        )
+        db.commit()
+    except IntegrityError as error:
+        db.rollback()
+        if output_path:
+            output_path.unlink(missing_ok=True)
+        conflicting_sales = find_exported_sales(
+            db,
+            run.company_id,
+            [item.sale_number for item in results if item.sale_number],
+        )
+        duplicate_sales = sorted({
+            normalize_sale_number(item.sale_number)
+            for item in results
+            if normalize_sale_number(item.sale_number) in conflicting_sales
+        })
+        if duplicate_sales:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Las ventas {', '.join(duplicate_sales)} ya fueron exportadas en otra corrida "
+                    "y no se pueden volver a exportar."
+                ),
+            ) from error
+        raise
+    except Exception:
+        db.rollback()
+        if output_path:
+            output_path.unlink(missing_ok=True)
+        raise
+
+    return StreamingResponse(
+        stream_file(output_path),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": f'attachment; filename="laitled-ventas-nuevas-{run_id[:8]}.xlsx"',
+            "Content-Length": str(output_path.stat().st_size),
+        },
+        background=BackgroundTask(output_path.unlink, missing_ok=True),
+    )
+
+
+@app.post("/api/v1/runs/{run_id}/export-odoo-only")
+def export_odoo_only_run(
+    run_id: str,
+    payload: RunExportRequest,
+    db: DbSession = Depends(get_db),
+    user: User = Depends(require_user),
+):
+    require_module_permission("cruce", "read", user, ("cruce.ver",))
+    run = db.query(ReconRun).filter(ReconRun.id == run_id).first()
+    if not run:
+        raise HTTPException(status_code=404, detail="Corrida no encontrada")
+    if len(payload.result_ids) != len(set(payload.result_ids)):
+        raise HTTPException(status_code=400, detail="La selección contiene registros duplicados.")
+
+    results = load_selected_run_results(
+        db,
+        run_id,
+        "odoo_only",
+        payload.result_ids,
+    )
+    if len(results) != len(payload.result_ids):
+        raise HTTPException(
+            status_code=400,
+            detail="Uno o más registros seleccionados no son ventas exclusivas de Odoo de esta corrida.",
+        )
+
+    workbook = build_odoo_only_workbook(results)
     output = io.BytesIO()
     workbook.save(output)
     output.seek(0)
     add_audit(
         db,
         user.id,
-        "runs.export",
-        f"Corrida {run_id}: {len(results)} ventas nuevas seleccionadas",
+        "runs.export_odoo_only",
+        f"Corrida {run_id}: {len(results)} ventas exclusivas de Odoo seleccionadas",
     )
     db.commit()
     return StreamingResponse(
         output,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": f'attachment; filename="laitled-ventas-nuevas-{run_id[:8]}.xlsx"'},
+        headers={"Content-Disposition": f'attachment; filename="laitled-ventas-solo-en-odoo-{run_id[:8]}.xlsx"'},
     )
 
 
@@ -1517,6 +1891,9 @@ def parse_quotation_date(value, sale_number):
             try:
                 return date.fromisoformat(raw_value)
             except ValueError as error:
+                spanish_date = parse_spanish_quotation_date(raw_value)
+                if spanish_date is not None:
+                    return spanish_date
                 raise HTTPException(
                     status_code=409,
                     detail=f"La fecha de venta de {sale_number} no tiene un formato válido para Odoo.",
@@ -1524,6 +1901,55 @@ def parse_quotation_date(value, sale_number):
     if parsed.tzinfo is not None:
         parsed = parsed.replace(tzinfo=None)
     return parsed
+
+
+def normalize_result_date(value):
+    if value is None or not str(value).strip():
+        return None
+    try:
+        return parse_quotation_date(value, "de la lista").isoformat()
+    except HTTPException:
+        return normalize_optional_text(value)
+
+
+def parse_spanish_quotation_date(value):
+    match = re.fullmatch(
+        r"(\d{1,2})\s+de\s+([a-záéíóúñ]+)\s+de\s+(\d{4})"
+        r"(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*hs\.?)?",
+        value.strip().casefold(),
+    )
+    if not match:
+        return None
+
+    month_number = {
+        "enero": 1,
+        "febrero": 2,
+        "marzo": 3,
+        "abril": 4,
+        "mayo": 5,
+        "junio": 6,
+        "julio": 7,
+        "agosto": 8,
+        "septiembre": 9,
+        "setiembre": 9,
+        "octubre": 10,
+        "noviembre": 11,
+        "diciembre": 12,
+    }.get(match.group(2))
+    if month_number is None:
+        return None
+
+    try:
+        return datetime(
+            int(match.group(3)),
+            month_number,
+            int(match.group(1)),
+            int(match.group(4) or 0),
+            int(match.group(5) or 0),
+            int(match.group(6) or 0),
+        )
+    except ValueError:
+        return None
 
 
 def parse_quotation_number(value, field_name, sale_number):
@@ -1544,13 +1970,84 @@ def parse_quotation_number(value, field_name, sale_number):
             status_code=409,
             detail=f"La venta {sale_number} no tiene un valor numérico válido en {field_name}.",
         )
-    return float(number)
+    return number
 
 
-def build_quotations_workbook(results):
+def allocate_total_by_quantity(total, quantities):
+    total_cents = (total * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    total_quantity = sum(quantities, Decimal("0"))
+    exact_line_cents = [
+        total_cents * quantity / total_quantity
+        for quantity in quantities
+    ]
+    allocated_line_cents = [
+        amount.to_integral_value(rounding=ROUND_FLOOR)
+        for amount in exact_line_cents
+    ]
+    remaining_cents = int(total_cents - sum(allocated_line_cents, Decimal("0")))
+    remainder_order = sorted(
+        range(len(quantities)),
+        key=lambda index: exact_line_cents[index] - allocated_line_cents[index],
+        reverse=True,
+    )
+    for index in remainder_order[:remaining_cents]:
+        allocated_line_cents[index] += 1
+    return [
+        amount_cents / Decimal("100") / quantity
+        for amount_cents, quantity in zip(allocated_line_cents, quantities)
+    ]
+
+
+def calculate_order_line_unit_prices(total_value, order_lines, sale_number):
+    total_paid = parse_quotation_number(total_value, "Total (MXN)", sale_number)
+    quantities = []
+    for line in order_lines:
+        if not isinstance(line, dict):
+            raise HTTPException(
+                status_code=409,
+                detail=f"La venta {sale_number} tiene una línea de producto con datos inválidos.",
+            )
+        quantity = parse_quotation_number(
+            line.get("units"),
+            "Order Lines/Quantity",
+            sale_number,
+        )
+        if quantity <= 0:
+            raise HTTPException(
+                status_code=409,
+                detail=f"La venta {sale_number} tiene una cantidad de producto no válida; debe ser mayor que cero.",
+            )
+        quantities.append(quantity)
+    return quantities, allocate_total_by_quantity(total_paid, quantities)
+
+
+def build_odoo_only_workbook(results):
     workbook = Workbook()
     sheet = workbook.active
-    sheet.title = "Quotations"
+    sheet.title = "Ventas solo en Odoo"
+    sheet.append(["Número de venta", "Total Odoo", "Detalle"])
+    for item in results:
+        sheet.append([
+            normalize_optional_text(item.sale_number),
+            item.odoo_total,
+            item.reason,
+        ])
+    sheet.freeze_panes = "A2"
+    sheet.auto_filter.ref = sheet.dimensions
+    for column in sheet.columns:
+        max_length = max(len(str(cell.value)) if cell.value is not None else 0 for cell in column)
+        column_letter = column[0].column_letter
+        sheet.column_dimensions[column_letter].width = min(max(max_length + 2, 12), 80)
+    return workbook
+
+
+def build_quotations_workbook(results, write_only=False):
+    workbook = Workbook(write_only=write_only)
+    if write_only:
+        sheet = workbook.create_sheet(title="Quotations")
+    else:
+        sheet = workbook.active
+        sheet.title = "Quotations"
     sheet.append(QUOTATION_COLUMNS)
     for item in results:
         sale_number = normalize_optional_text(item.sale_number)
@@ -1584,53 +2081,67 @@ def build_quotations_workbook(results):
             customer_reference = f"{reference_sku or ''} / {shipment_id}"
         else:
             customer_reference = reference_sku or ""
+        buyer = normalize_optional_text(details.get("buyer"))
         order_date = parse_quotation_date(details.get("order_date"), sale_number)
-
-        for line_index, line in enumerate(order_lines):
-            if not isinstance(line, dict):
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"La venta {sale_number} tiene una línea de producto con datos inválidos.",
-                )
+        quantities, unit_prices = calculate_order_line_unit_prices(
+            item.ml_total,
+            order_lines,
+            sale_number,
+        )
+        for line_index, (line, quantity, unit_price) in enumerate(zip(order_lines, quantities, unit_prices)):
             sku = normalize_optional_text(line.get("sku"))
             if not sku:
                 raise HTTPException(
                     status_code=409,
                     detail=f"La venta {sale_number} tiene una línea sin SKU; no puede importarse como producto en Odoo.",
                 )
-            quantity = parse_quotation_number(
-                line.get("units"),
-                "Order Lines/Quantity",
-                sale_number,
-            )
-            unit_price = parse_quotation_number(
-                line.get("suggested_unit_price"),
-                "Order Lines/Unit Price",
-                sale_number,
-            )
-
             values = [""] * len(QUOTATION_COLUMNS)
             if line_index == 0:
-                values[1] = "MERCADO LIBRE P. EN GRAL."
-                values[2] = order_date or ""
-                values[9] = "Sitio web"
+                values[0] = "MERCADO LIBRE P. EN GRAL."
+                values[1] = order_date or ""
+                values[8] = "Sitio web"
+                values[9] = "Isaac Garcia Rivera"
                 values[10] = "ML Full"
                 values[11] = "Gastos en general"
                 values[12] = "MercadoLibre"
                 values[13] = customer_reference
-                values[15] = sale_number
-            values[5] = sku
-            values[6] = quantity
-            values[7] = unit_price
+                values[14] = buyer or ""
+                values[16] = sale_number
+            values[4] = sku
+            values[5] = float(quantity)
+            values[6] = float(unit_price)
+            if line_index == 0 and order_date is not None and write_only:
+                date_cell = WriteOnlyCell(sheet, value=order_date)
+                date_cell.number_format = (
+                    "yyyy-mm-dd hh:mm:ss.000"
+                    if isinstance(order_date, datetime)
+                    else "yyyy-mm-dd"
+                )
+                values[1] = date_cell
             sheet.append(values)
-            if line_index == 0 and order_date is not None:
-                date_cell = sheet.cell(row=sheet.max_row, column=3)
+            if line_index == 0 and order_date is not None and not write_only:
+                date_cell = sheet.cell(row=sheet.max_row, column=2)
                 date_cell.number_format = (
                     "yyyy-mm-dd hh:mm:ss.000"
                     if isinstance(order_date, datetime)
                     else "yyyy-mm-dd"
                 )
     return workbook
+
+
+def stream_file(path: Path, chunk_size=1024 * 1024):
+    stream_size = 0
+    try:
+        with path.open("rb") as source:
+            while True:
+                chunk = source.read(chunk_size)
+                if not chunk:
+                    break
+                stream_size += len(chunk)
+                yield chunk
+        logger.info("Quotation export stream finished: file=%s size=%d", str(path), stream_size)
+    finally:
+        path.unlink(missing_ok=True)
 
 
 @app.get("/api/v1/audit")

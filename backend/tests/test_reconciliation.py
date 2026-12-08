@@ -7,10 +7,10 @@ CROSS_STATUSES = {"Entregado": "cross"}
 
 
 class ReconciliationTests(unittest.TestCase):
-    def test_grouped_marketplace_rows_sum_before_comparison(self):
+    def test_duplicate_marketplace_rows_with_same_total_are_not_summed(self):
         results, summary = reconcile_sales(
             [("1001", 30)],
-            [("1001", 10, "Entregado"), ("1001", 20, "Entregado")],
+            [("1001", 30, "Entregado"), ("1001", 30, "Entregado")],
             CROSS_STATUSES,
         )
 
@@ -20,6 +20,37 @@ class ReconciliationTests(unittest.TestCase):
         self.assertEqual(results[0]["ml_row_count"], 2)
         self.assertEqual(summary["sin_cambios"], 1)
         self.assertEqual(summary["coincidencias"], 1)
+
+    def test_duplicate_marketplace_rows_with_different_totals_need_review(self):
+        results, summary = reconcile_sales(
+            [("1001", 30)],
+            [("1001", 10, "Entregado"), ("1001", 20, "Entregado")],
+            CROSS_STATUSES,
+        )
+
+        self.assertEqual(results[0]["category"], "non_comparable")
+        self.assertIsNone(results[0]["ml_total"])
+        self.assertIn("$10.00", results[0]["reason"])
+        self.assertIn("$20.00", results[0]["reason"])
+        self.assertEqual(summary["no_comparables"], 1)
+
+    def test_matched_sale_keeps_product_details_for_result_lists(self):
+        export_details = {
+            "order_date": "2025-06-17T14:41:14",
+            "shipment_id": "SHIP-1",
+            "buyer": "Comprador 1",
+            "reference_sku": "SKU-1",
+            "order_lines": [{"sku": "SKU-1", "units": 3, "suggested_unit_price": 10}],
+        }
+
+        results, _ = reconcile_sales(
+            [("1001", 30)],
+            [("1001", 30, "Entregado", 0, None, export_details)],
+            CROSS_STATUSES,
+        )
+
+        self.assertEqual(results[0]["category"], "matched")
+        self.assertEqual(results[0]["export_details"], export_details)
 
     def test_package_compares_parent_total_once_and_counts_component_rows(self):
         package_details = [{
@@ -31,6 +62,7 @@ class ReconciliationTests(unittest.TestCase):
         export_details = {
             "order_date": "2025-06-17T14:41:14",
             "shipment_id": "SHIP-1",
+            "buyer": "Comprador paquete",
             "reference_sku": "SKU-PACK",
             "order_lines": package_details,
         }
@@ -51,6 +83,7 @@ class ReconciliationTests(unittest.TestCase):
         export_details = {
             "order_date": "2025-06-17T14:41:14",
             "shipment_id": "SHIP-1",
+            "buyer": "Comprador paquete",
             "reference_sku": "SKU-PACK",
             "order_lines": [{
                 "sku": "SKU-A",
@@ -71,12 +104,14 @@ class ReconciliationTests(unittest.TestCase):
         first_details = {
             "order_date": "2025-06-17T14:41:14",
             "shipment_id": "SHIP-1",
+            "buyer": "Comprador 1",
             "reference_sku": "SKU-A",
             "order_lines": [{"sku": "SKU-A", "units": 1, "suggested_unit_price": 12}],
         }
         second_details = {
             "order_date": "2025-06-17T14:41:14",
             "shipment_id": "SHIP-1",
+            "buyer": "Comprador 2",
             "reference_sku": "SKU-B",
             "order_lines": [{"sku": "SKU-B", "units": 2, "suggested_unit_price": 9}],
         }
@@ -84,14 +119,15 @@ class ReconciliationTests(unittest.TestCase):
             [],
             [
                 ("1003", 12, "Entregado", 0, None, first_details),
-                ("1003", 18, "Entregado", 0, None, second_details),
+                ("1003", 12, "Entregado", 0, None, second_details),
             ],
             CROSS_STATUSES,
         )
 
         self.assertEqual(results[0]["category"], "new")
-        self.assertEqual(results[0]["ml_total"], "30.00")
+        self.assertEqual(results[0]["ml_total"], "12.00")
         self.assertEqual(results[0]["export_details"]["reference_sku"], "SKU-A")
+        self.assertEqual(results[0]["export_details"]["buyer"], "Comprador 1")
         self.assertEqual(
             results[0]["export_details"]["order_lines"],
             first_details["order_lines"] + second_details["order_lines"],
@@ -123,6 +159,7 @@ class ReconciliationTests(unittest.TestCase):
         export_details = {
             "order_date": "2025-06-17T14:41:14",
             "shipment_id": None,
+            "buyer": None,
             "reference_sku": "SKU-1002",
             "order_lines": [{
                 "sku": "SKU-1002",
@@ -180,6 +217,28 @@ class ReconciliationTests(unittest.TestCase):
         self.assertEqual(odoo_only["odoo_total"], "45.50")
         self.assertEqual(summary["odoo_sin_ml"], 1)
 
+    def test_sale_date_prefers_marketplace_and_uses_odoo_date_for_odoo_only_sales(self):
+        results, _ = reconcile_sales(
+            [
+                ("1001", 30, "2026-11-17T10:00:00"),
+                ("1002", 45.5, "2026-11-18T11:00:00"),
+            ],
+            [(
+                "1001",
+                30,
+                "Entregado",
+                0,
+                None,
+                {"order_date": "2026-11-16T09:00:00"},
+            )],
+            CROSS_STATUSES,
+        )
+
+        matched = next(result for result in results if result["category"] == "matched")
+        odoo_only = next(result for result in results if result["category"] == "odoo_only")
+        self.assertEqual(matched["export_details"]["order_date"], "2026-11-16T09:00:00")
+        self.assertEqual(odoo_only["export_details"]["order_date"], "2026-11-18T11:00:00")
+
     def test_unmatched_odoo_rows_with_invalid_or_duplicate_totals_are_not_comparable(self):
         results, summary = reconcile_sales(
             [("103", None), ("104", 10), ("104", 11)],
@@ -192,10 +251,22 @@ class ReconciliationTests(unittest.TestCase):
         self.assertEqual(summary["odoo_sin_ml"], 0)
         self.assertEqual(summary["no_comparables"], 2)
 
-    def test_sale_numbers_keep_leading_zeroes_and_trim_only_whitespace(self):
+    def test_sale_numbers_keep_leading_zeroes_remove_hash_prefix_and_trim_whitespace(self):
         self.assertEqual(normalize_sale_number(" 001.0 "), "001.0")
         self.assertEqual(normalize_sale_number(" 001 "), "001")
+        self.assertEqual(normalize_sale_number(" # 001 "), "001")
         self.assertEqual(normalize_sale_number(1.0), "1")
+
+    def test_sale_number_with_hash_matches_same_number_without_hash(self):
+        results, summary = reconcile_sales(
+            [("2000016289177439", 10)],
+            [("#2000016289177439", 10, "Entregado")],
+            CROSS_STATUSES,
+        )
+
+        self.assertEqual(results[0]["category"], "matched")
+        self.assertEqual(results[0]["sale_number"], "2000016289177439")
+        self.assertEqual(summary["coincidencias"], 1)
 
     def test_sales_with_different_leading_zeroes_do_not_match(self):
         results, summary = reconcile_sales(

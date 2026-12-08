@@ -122,6 +122,20 @@ class ReconRunResult(Base):
     reason = Column(Text, nullable=True)
     package_details = Column(Text, nullable=True)
     export_details = Column(Text, nullable=True)
+    exported_at = Column(DateTime, nullable=True)
+
+
+class ExportedSale(Base):
+    __tablename__ = "cruce_exported_sales"
+    __table_args__ = (
+        UniqueConstraint("company_id", "sale_number", name="uq_cruce_exported_sale_company_number"),
+    )
+
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    company_id = Column(String, nullable=False, default="default")
+    sale_number = Column(String, nullable=False)
+    source_run_id = Column(String, nullable=False)
+    exported_at = Column(DateTime, nullable=False)
 
 
 class ReferenceCounter(Base):

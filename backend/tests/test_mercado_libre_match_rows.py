@@ -12,6 +12,7 @@ from sqlalchemy import create_engine, inspect, text
 from app.main import (
     MERCADO_LIBRE_COLUMNS,
     ensure_recon_export_details_column,
+    ensure_recon_exported_at_column,
     ensure_recon_package_details_column,
     read_mercado_libre_match_rows,
 )
@@ -34,9 +35,9 @@ def create_report(rows):
 
     for row_number, row in enumerate(rows, start=7):
         sale_number, total, status, row_type, *details = row
-        sku, title, units, suggested_unit_price, order_date, shipment_id = (
-            details + [None, None, None, None, None, None]
-        )[:6]
+        sku, title, units, suggested_unit_price, order_date, shipment_id, buyer = (
+            details + [None, None, None, None, None, None, None]
+        )[:7]
         sheet.cell(row=row_number, column=1, value=sale_number)
         sheet.cell(row=row_number, column=4, value=status)
         sheet.cell(row=row_number, column=9, value=units)
@@ -53,6 +54,11 @@ def create_report(rows):
             row=row_number,
             column=MERCADO_LIBRE_COLUMNS.index("Identificador de envío") + 1,
             value=shipment_id,
+        )
+        sheet.cell(
+            row=row_number,
+            column=MERCADO_LIBRE_COLUMNS.index("Comprador") + 1,
+            value=buyer,
         )
         if row_type == "package":
             sheet.cell(row=row_number, column=4).fill = PACKAGE_HEADER_FILL
@@ -79,6 +85,7 @@ class MercadoLibreMatchRowsTests(unittest.TestCase):
                 120,
                 datetime(2025, 6, 17, 14, 41, 14, 997000),
                 "SHIP-1",
+                "Comprador paquete",
             ),
             ("item-1", None, "En camino", "component", "SKU-A", "Producto A", 1, 25.5),
             ("item-2", None, "Entregado", "component", "SKU-B", "Producto B", 2, 30),
@@ -93,6 +100,7 @@ class MercadoLibreMatchRowsTests(unittest.TestCase):
                 10.25,
                 datetime(2025, 6, 18, 9, 0),
                 "SHIP-2",
+                "Comprador 2",
             ),
         ])
         try:
@@ -121,6 +129,7 @@ class MercadoLibreMatchRowsTests(unittest.TestCase):
                         {
                             "order_date": "2025-06-17T14:41:14.997000",
                             "shipment_id": "SHIP-1",
+                            "buyer": "Comprador paquete",
                             "reference_sku": "SKU-PACK",
                             "order_lines": [
                                 {
@@ -147,6 +156,7 @@ class MercadoLibreMatchRowsTests(unittest.TestCase):
                         {
                             "order_date": "2025-06-18T09:00:00",
                             "shipment_id": "SHIP-2",
+                            "buyer": "Comprador 2",
                             "reference_sku": "SKU-C",
                             "order_lines": [
                                 {
@@ -186,12 +196,15 @@ class MercadoLibreMatchRowsTests(unittest.TestCase):
         try:
             ensure_recon_package_details_column(test_engine)
             ensure_recon_export_details_column(test_engine)
+            ensure_recon_exported_at_column(test_engine)
             ensure_recon_package_details_column(test_engine)
             ensure_recon_export_details_column(test_engine)
+            ensure_recon_exported_at_column(test_engine)
 
             columns = {column["name"] for column in inspect(test_engine).get_columns(table_name)}
             self.assertIn("package_details", columns)
             self.assertIn("export_details", columns)
+            self.assertIn("exported_at", columns)
         finally:
             test_engine.dispose()
 

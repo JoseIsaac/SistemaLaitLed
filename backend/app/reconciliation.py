@@ -14,7 +14,7 @@ def normalize_sale_number(value) -> str:
         return ""
     if isinstance(value, float) and value.is_integer():
         return str(int(value))
-    return str(value).strip()
+    return str(value).strip().removeprefix("#").strip()
 
 
 def parse_money(value) -> Decimal | None:
@@ -61,12 +61,14 @@ def reconcile_sales(odoo_rows, mercado_libre_rows, status_actions):
 
     odoo_by_sale = defaultdict(list)
     odoo_without_sale_number = 0
-    for sale_number, raw_total in odoo_rows:
+    for row in odoo_rows:
+        sale_number, raw_total = row[:2]
+        order_date = row[2] if len(row) > 2 else None
         key = normalize_sale_number(sale_number)
         if not key:
             odoo_without_sale_number += 1
             continue
-        odoo_by_sale[key].append(parse_money(raw_total))
+        odoo_by_sale[key].append((parse_money(raw_total), order_date))
 
     mercado_libre_by_sale = defaultdict(list)
     pending_records = []
@@ -101,6 +103,7 @@ def reconcile_sales(odoo_rows, mercado_libre_rows, status_actions):
                 "ml_row_count": grouped_row_count,
                 "reason": reason,
                 "package_details": package_details,
+                "export_details": export_details,
             })
             continue
         mercado_libre_by_sale[key].append(
@@ -143,6 +146,10 @@ def reconcile_sales(odoo_rows, mercado_libre_rows, status_actions):
                     (item.get("reference_sku") for item in available_export_details if item.get("reference_sku")),
                     None,
                 ),
+                "buyer": next(
+                    (item.get("buyer") for item in available_export_details if item.get("buyer")),
+                    None,
+                ),
                 "order_lines": [
                     line
                     for item in available_export_details
@@ -150,8 +157,26 @@ def reconcile_sales(odoo_rows, mercado_libre_rows, status_actions):
                 ],
             }
         status_label = " / ".join(value or "(Estado vacío)" for value in status_values)
+        distinct_totals = list(dict.fromkeys(total for total in row_totals if total is not None))
+        if len(distinct_totals) > 1:
+            total_labels = ", ".join(f"${total:.2f}" for total in distinct_totals)
+            non_comparable_records.append({
+                "category": "non_comparable",
+                "sale_number": sale_number,
+                "ml_total": None,
+                "odoo_total": None,
+                "ml_row_count": grouped_row_count,
+                "reason": (
+                    "La venta contiene valores distintos en Total (MXN): "
+                    f"{total_labels}. Requiere revisión."
+                ),
+                "package_details": package_details,
+                "export_details": export_details,
+            })
+            continue
+
         grouped_total = (
-            sum(row_totals, Decimal("0.00")).quantize(CENT)
+            row_totals[0]
             if all(total is not None for total in row_totals)
             else None
         )
@@ -164,6 +189,7 @@ def reconcile_sales(odoo_rows, mercado_libre_rows, status_actions):
                 "ml_row_count": grouped_row_count,
                 "reason": f"Estado configurado como Caso especial: {status_label}",
                 "package_details": package_details,
+                "export_details": export_details,
             })
             continue
         if "pending" in actions:
@@ -175,6 +201,7 @@ def reconcile_sales(odoo_rows, mercado_libre_rows, status_actions):
                 "ml_row_count": grouped_row_count,
                 "reason": f"Estado configurado como Pendiente logístico: {status_label}",
                 "package_details": package_details,
+                "export_details": export_details,
             })
             continue
         if any(total is None for total in row_totals):
@@ -186,6 +213,7 @@ def reconcile_sales(odoo_rows, mercado_libre_rows, status_actions):
                 "ml_row_count": grouped_row_count,
                 "reason": f"Uno o más valores de Total (MXN) están vacíos o no son numéricos. Estado: {status_label}",
                 "package_details": package_details,
+                "export_details": export_details,
             })
             continue
 
@@ -213,10 +241,11 @@ def reconcile_sales(odoo_rows, mercado_libre_rows, status_actions):
                 "ml_row_count": grouped_row_count,
                 "reason": "Numero de Venta ML está duplicado en el reporte de Odoo",
                 "package_details": package_details,
+                "export_details": export_details,
             })
             continue
 
-        odoo_total = existing_records[0]
+        odoo_total = existing_records[0][0]
         if odoo_total is None:
             non_comparable_records.append({
                 "category": "non_comparable",
@@ -226,6 +255,7 @@ def reconcile_sales(odoo_rows, mercado_libre_rows, status_actions):
                 "ml_row_count": grouped_row_count,
                 "reason": f"El Total de Odoo está vacío o no es numérico. Estado: {status_label}",
                 "package_details": package_details,
+                "export_details": export_details,
             })
         elif ml_total == odoo_total:
             matched_records.append({
@@ -236,6 +266,7 @@ def reconcile_sales(odoo_rows, mercado_libre_rows, status_actions):
                 "ml_row_count": grouped_row_count,
                 "reason": None,
                 "package_details": package_details,
+                "export_details": export_details,
             })
         else:
             amount_mismatch_records.append({
@@ -246,12 +277,14 @@ def reconcile_sales(odoo_rows, mercado_libre_rows, status_actions):
                 "ml_row_count": grouped_row_count,
                 "reason": f"El Total de Mercado Libre no coincide con el Total de Odoo. Estado: {status_label}",
                 "package_details": package_details,
+                "export_details": export_details,
             })
 
     odoo_only_records = []
     for sale_number, existing_records in odoo_by_sale.items():
         if sale_number in mercado_libre_by_sale:
             continue
+        odoo_order_date = next((record[1] for record in existing_records if record[1]), None)
         if len(existing_records) > 1:
             non_comparable_records.append({
                 "category": "non_comparable",
@@ -260,8 +293,9 @@ def reconcile_sales(odoo_rows, mercado_libre_rows, status_actions):
                 "odoo_total": None,
                 "ml_row_count": 0,
                 "reason": "Numero de Venta ML está duplicado en el reporte de Odoo",
+                "export_details": {"order_date": odoo_order_date},
             })
-        elif existing_records[0] is None:
+        elif existing_records[0][0] is None:
             non_comparable_records.append({
                 "category": "non_comparable",
                 "sale_number": sale_number,
@@ -269,15 +303,17 @@ def reconcile_sales(odoo_rows, mercado_libre_rows, status_actions):
                 "odoo_total": None,
                 "ml_row_count": 0,
                 "reason": "El Total de Odoo está vacío o no es numérico",
+                "export_details": {"order_date": odoo_order_date},
             })
         else:
             odoo_only_records.append({
                 "category": "odoo_only",
                 "sale_number": sale_number,
                 "ml_total": None,
-                "odoo_total": format_money(existing_records[0]),
+                "odoo_total": format_money(existing_records[0][0]),
                 "ml_row_count": 0,
                 "reason": "No se encontró # de venta en el reporte de Mercado Libre",
+                "export_details": {"order_date": odoo_order_date},
             })
 
     summary = {
