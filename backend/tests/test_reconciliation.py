@@ -50,7 +50,7 @@ class ReconciliationTests(unittest.TestCase):
         )
 
         self.assertEqual(results[0]["category"], "matched")
-        self.assertEqual(results[0]["export_details"], export_details)
+        self.assertEqual(results[0]["export_details"], {**export_details, "ml_status": "Entregado"})
 
     def test_package_compares_parent_total_once_and_counts_component_rows(self):
         package_details = [{
@@ -98,7 +98,7 @@ class ReconciliationTests(unittest.TestCase):
         )
 
         self.assertEqual(results[0]["category"], "new")
-        self.assertEqual(results[0]["export_details"], export_details)
+        self.assertEqual(results[0]["export_details"], {**export_details, "ml_status": "Paquete de 1 productos"})
 
     def test_new_sale_combines_export_lines_from_rows_with_the_same_sale_number(self):
         first_details = {
@@ -177,7 +177,7 @@ class ReconciliationTests(unittest.TestCase):
         self.assertEqual(results[0]["category"], "new")
         self.assertEqual(results[0]["sale_number"], "1002")
         self.assertEqual(results[0]["ml_total"], "25.50")
-        self.assertEqual(results[0]["export_details"], export_details)
+        self.assertEqual(results[0]["export_details"], {**export_details, "ml_status": "Entregado"})
         self.assertEqual(summary["nuevas"], 1)
 
     def test_changed_total_has_its_own_category(self):

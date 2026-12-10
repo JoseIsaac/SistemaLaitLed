@@ -1,5 +1,6 @@
 from collections import defaultdict
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+import unicodedata
 
 
 CENT = Decimal("0.01")
@@ -31,6 +32,16 @@ def parse_money(value) -> Decimal | None:
 
 def format_money(value: Decimal | None) -> str | None:
     return f"{value:.2f}" if value is not None else None
+
+
+def is_return_status(status_value: str | None) -> bool:
+    if not status_value:
+        return False
+    normalized = "".join(
+        ch for ch in unicodedata.normalize("NFKD", str(status_value))
+        if not unicodedata.combining(ch)
+    ).lower()
+    return "devolucion" in normalized
 
 
 def mercado_libre_row_parts(row):
@@ -74,6 +85,7 @@ def reconcile_sales(odoo_rows, mercado_libre_rows, status_actions):
     pending_records = []
     special_records = []
     non_comparable_records = []
+    returns_records = []
     for row in mercado_libre_rows:
         sale_number, raw_total, status_value, package_product_count, package_details, export_details = (
             mercado_libre_row_parts(row)
@@ -82,19 +94,27 @@ def reconcile_sales(odoo_rows, mercado_libre_rows, status_actions):
         total = parse_money(raw_total)
         grouped_row_count = 1 + package_product_count
         if not key:
-            action = status_actions[status_value]
-            if action == "pending":
-                category = "pending"
-                reason = f"Estado configurado como Pendiente logístico: {status_value or '(Estado vacío)'}"
-                target = pending_records
-            elif action == "special":
-                category = "special"
-                reason = f"Estado configurado como Caso especial: {status_value or '(Estado vacío)'}"
-                target = special_records
+            row_export_details = dict(export_details) if isinstance(export_details, dict) else {}
+            if status_value:
+                row_export_details["ml_status"] = status_value
+            if is_return_status(status_value):
+                category = "returns"
+                reason = f"Estado con devolución: {status_value}"
+                target = returns_records
             else:
-                category = "non_comparable"
-                reason = "La fila de Mercado Libre no tiene # de venta para emparejar"
-                target = non_comparable_records
+                action = status_actions[status_value]
+                if action == "pending":
+                    category = "pending"
+                    reason = f"Estado configurado como Pendiente logístico: {status_value or '(Estado vacío)'}"
+                    target = pending_records
+                elif action == "special":
+                    category = "special"
+                    reason = f"Estado configurado como Caso especial: {status_value or '(Estado vacío)'}"
+                    target = special_records
+                else:
+                    category = "non_comparable"
+                    reason = "La fila de Mercado Libre no tiene # de venta para emparejar"
+                    target = non_comparable_records
             target.append({
                 "category": category,
                 "sale_number": None,
@@ -103,7 +123,7 @@ def reconcile_sales(odoo_rows, mercado_libre_rows, status_actions):
                 "ml_row_count": grouped_row_count,
                 "reason": reason,
                 "package_details": package_details,
-                "export_details": export_details,
+                "export_details": row_export_details or None,
             })
             continue
         mercado_libre_by_sale[key].append(
@@ -157,7 +177,28 @@ def reconcile_sales(odoo_rows, mercado_libre_rows, status_actions):
                 ],
             }
         status_label = " / ".join(value or "(Estado vacío)" for value in status_values)
+        if export_details is None:
+            export_details = {"ml_status": status_label}
+        else:
+            export_details["ml_status"] = status_label
         distinct_totals = list(dict.fromkeys(total for total in row_totals if total is not None))
+        grouped_total = (
+            row_totals[0]
+            if all(total is not None for total in row_totals)
+            else None
+        )
+        if any(is_return_status(value) for value in status_values):
+            returns_records.append({
+                "category": "returns",
+                "sale_number": sale_number,
+                "ml_total": format_money(grouped_total),
+                "odoo_total": None,
+                "ml_row_count": grouped_row_count,
+                "reason": f"Estado con devolución: {status_label}",
+                "package_details": package_details,
+                "export_details": export_details,
+            })
+            continue
         if len(distinct_totals) > 1:
             total_labels = ", ".join(f"${total:.2f}" for total in distinct_totals)
             non_comparable_records.append({
@@ -324,6 +365,7 @@ def reconcile_sales(odoo_rows, mercado_libre_rows, status_actions):
         "casos_especiales": len(special_records),
         "no_comparables": len(non_comparable_records),
         "pendientes_logisticos": len(pending_records),
+        "devoluciones": len(returns_records),
         "sin_cambios": len(matched_records),
         "odoo_sin_numero_ignorados": odoo_without_sale_number,
     }
@@ -334,6 +376,7 @@ def reconcile_sales(odoo_rows, mercado_libre_rows, status_actions):
         + odoo_only_records
         + special_records
         + non_comparable_records
-        + pending_records,
+        + pending_records
+        + returns_records,
         summary,
     )

@@ -85,9 +85,10 @@ type ReconRun = {
 
 type ReconRunResult = {
   id: string;
-  category: "new" | "matched" | "amount_mismatch" | "odoo_only" | "special" | "non_comparable" | "pending";
+  category: "new" | "matched" | "amount_mismatch" | "odoo_only" | "special" | "non_comparable" | "pending" | "returns";
   sale_number: string | null;
   sale_date: string | null;
+  ml_status?: string | null;
   sku: string | null;
   units: number | string | null;
   ml_total: string | null;
@@ -107,7 +108,34 @@ type PackageProduct = {
   suggested_unit_price: number | string | null;
 };
 
-type ResultListKey = "new" | "matched" | "amount_mismatch" | "odoo_only" | "special" | "non_comparable" | "pending";
+type ResultListKey =
+  | "new"
+  | "matched"
+  | "amount_mismatch"
+  | "odoo_only"
+  | "special"
+  | "non_comparable"
+  | "pending"
+  | "migrated"
+  | "to_migrate"
+  | "zero_amount"
+  | "returns";
+
+type ListColumnFilter = {
+  saleSearch: string;
+  dateFrom: string;
+  dateTo: string;
+  sku: string;
+  status: string;
+};
+
+const emptyListColumnFilter: ListColumnFilter = {
+  saleSearch: "",
+  dateFrom: "",
+  dateTo: "",
+  sku: "",
+  status: "",
+};
 type SaleDateRange = { from: string; to: string };
 type SaleDateFilters = Record<ResultListKey, SaleDateRange>;
 type BrowserSaveFileHandle = {
@@ -134,6 +162,10 @@ function emptySaleDateFilters(): SaleDateFilters {
     special: { from: "", to: "" },
     non_comparable: { from: "", to: "" },
     pending: { from: "", to: "" },
+    migrated: { from: "", to: "" },
+    to_migrate: { from: "", to: "" },
+    zero_amount: { from: "", to: "" },
+    returns: { from: "", to: "" },
   };
 }
 
@@ -445,6 +477,11 @@ function App() {
   const [selectedMlBatch, setSelectedMlBatch] = useState("");
   const [selectedOdooBatch, setSelectedOdooBatch] = useState("");
   const [selectedRunId, setSelectedRunId] = useState("");
+  const [activeSummaryCard, setActiveSummaryCard] = useState<ResultListKey | "">("");
+  const [listPageSizes, setListPageSizes] = useState<Record<string, number>>({});
+  const [listPages, setListPages] = useState<Record<string, number>>({});
+  const [listFilters, setListFilters] = useState<Record<string, ListColumnFilter>>({});
+  const [listSelectedIds, setListSelectedIds] = useState<Record<string, string[]>>({});
   const [runResults, setRunResults] = useState<ReconRunResult[]>([]);
   const [selectedExportResultIds, setSelectedExportResultIds] = useState<string[]>([]);
   const [selectedOdooOnlyResultIds, setSelectedOdooOnlyResultIds] = useState<string[]>([]);
@@ -1201,6 +1238,74 @@ function App() {
     }
   }
 
+  function getListPageSize(key: string) {
+    return listPageSizes[key] ?? 10;
+  }
+
+  function getListPage(key: string) {
+    return listPages[key] ?? 1;
+  }
+
+  function getListFilter(key: string): ListColumnFilter {
+    return listFilters[key] ?? emptyListColumnFilter;
+  }
+
+  function updateListFilter(key: string, patch: Partial<ListColumnFilter>) {
+    setListFilters((prev) => ({
+      ...prev,
+      [key]: { ...(prev[key] ?? emptyListColumnFilter), ...patch },
+    }));
+    setListPages((prev) => ({ ...prev, [key]: 1 }));
+  }
+
+  function filterListResults(items: ReconRunResult[], key: string): ReconRunResult[] {
+    const f = getListFilter(key);
+    const saleQ = f.saleSearch.trim().toLowerCase();
+    const skuQ = f.sku.trim().toLowerCase();
+    const statusQ = f.status.trim().toLowerCase();
+    return items.filter((item) => {
+      if (saleQ && !(item.sale_number || "").toLowerCase().includes(saleQ)) return false;
+      if (f.dateFrom && (!item.sale_date || item.sale_date < f.dateFrom)) return false;
+      if (f.dateTo && (!item.sale_date || item.sale_date > f.dateTo)) return false;
+      if (skuQ && !(item.sku || "").toLowerCase().includes(skuQ)) return false;
+      if (statusQ && !(item.ml_status || "").toLowerCase().includes(statusQ)) return false;
+      return true;
+    });
+  }
+
+  async function exportGenericListResults(runId: string, resultIds: string[]) {
+    setMessage("");
+    const token = localStorage.getItem("laitled_token");
+    try {
+      const response = await fetch(`${API}/api/v1/runs/${runId}/export-list`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({ result_ids: resultIds }),
+      });
+      if (!response.ok) {
+        const body = await response.json().catch(() => ({}));
+        throw new Error(body.detail || "No se pudo exportar la lista seleccionada");
+      }
+      const blob = await response.blob();
+      const disposition = response.headers.get("Content-Disposition") || "";
+      const filenameMatch = disposition.match(/filename="([^"]+)"/);
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = filenameMatch?.[1] || `laitled-resultados-${runId.slice(0, 8)}.xlsx`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      setMessage(`Archivo ${link.download} descargado correctamente.`);
+    } catch (err) {
+      showError(err instanceof Error ? err.message : "No se pudo exportar la lista");
+    }
+  }
+
   async function exportOdooOnlyRun(runId: string, resultIds: string[]) {
     setMessage("");
     const token = localStorage.getItem("laitled_token");
@@ -1419,7 +1524,7 @@ function App() {
         {message && <div className="alert">{message}</div>}
 
         {page === "dashboard" && <section className="dashboard-placeholder" aria-label="Dashboard" />}
-        {page === "referencias" && <References user={user} onMessage={setMessage} />}
+        {page === "referencias" && <References user={user} onMessage={setMessage} onError={showError} />}
 
         {page === "cruce" && (
           <section>
@@ -1538,55 +1643,334 @@ function App() {
               <div className="run-results">
                 <div className="run-results-heading">
                   <h3>Resumen de la corrida</h3>
-                  <label className="run-results-page-size">
-                    <span>Registros por lista</span>
-                    <select
-                      value={pageSize}
-                      onChange={(event) => changeResultsPageSize(Number(event.target.value))}
-                      aria-label="Registros por lista en el resumen de la corrida"
-                    >
-                      <option value={10}>10</option>
-                      <option value={20}>20</option>
-                      <option value={50}>50</option>
-                      <option value={200}>200</option>
-                      <option value={0}>Todos</option>
-                    </select>
-                  </label>
                 </div>
                 <div className="run-summary-cards">
-                  <article className="run-summary-card">
+                  <button
+                    type="button"
+                    className={`run-summary-card ${activeSummaryCard === "matched" ? "active" : ""}`}
+                    onClick={() => setActiveSummaryCard(activeSummaryCard === "matched" ? "" : "matched")}
+                  >
                     <strong>{selectedRun?.summary.coincidencias ?? selectedRun?.summary.sin_cambios ?? matchedRunResults.length}</strong>
                     <span>Importes coincidentes</span>
-                  </article>
-                  <article className="run-summary-card">
+                  </button>
+                  <button
+                    type="button"
+                    className={`run-summary-card ${activeSummaryCard === "amount_mismatch" ? "active" : ""}`}
+                    onClick={() => setActiveSummaryCard(activeSummaryCard === "amount_mismatch" ? "" : "amount_mismatch")}
+                  >
                     <strong>{selectedRun?.summary.diferencias_importe ?? mismatchRunResults.length}</strong>
                     <span>Diferencias de importe</span>
-                  </article>
-                  <article className="run-summary-card">
+                  </button>
+                  <button
+                    type="button"
+                    className={`run-summary-card ${activeSummaryCard === "new" ? "active" : ""}`}
+                    onClick={() => setActiveSummaryCard(activeSummaryCard === "new" ? "" : "new")}
+                  >
                     <strong>{selectedRun?.summary.nuevas ?? newRunResults.length}</strong>
                     <span>Solo en Mercado Libre</span>
-                  </article>
-                  <article className="run-summary-card">
+                  </button>
+                  <button
+                    type="button"
+                    className={`run-summary-card ${activeSummaryCard === "odoo_only" ? "active" : ""}`}
+                    onClick={() => setActiveSummaryCard(activeSummaryCard === "odoo_only" ? "" : "odoo_only")}
+                  >
                     <strong>{selectedRun?.summary.odoo_sin_ml ?? odooOnlyRunResults.length}</strong>
                     <span>Solo en Odoo</span>
-                  </article>
-                  <article className="run-summary-card">
+                  </button>
+                  <button
+                    type="button"
+                    className={`run-summary-card ${activeSummaryCard === "special" ? "active" : ""}`}
+                    onClick={() => setActiveSummaryCard(activeSummaryCard === "special" ? "" : "special")}
+                  >
                     <strong>{selectedRun?.summary.casos_especiales ?? specialRunResults.length}</strong>
                     <span>Estados especiales</span>
-                  </article>
-                  <article className="run-summary-card">
+                  </button>
+                  <button
+                    type="button"
+                    className={`run-summary-card ${activeSummaryCard === "non_comparable" ? "active" : ""}`}
+                    onClick={() => setActiveSummaryCard(activeSummaryCard === "non_comparable" ? "" : "non_comparable")}
+                  >
                     <strong>{selectedRun?.summary.no_comparables ?? nonComparableRunResults.length}</strong>
                     <span>No comparables</span>
-                  </article>
-                  <article className="run-summary-card">
+                  </button>
+                  <button
+                    type="button"
+                    className={`run-summary-card ${activeSummaryCard === "pending" ? "active" : ""}`}
+                    onClick={() => setActiveSummaryCard(activeSummaryCard === "pending" ? "" : "pending")}
+                  >
                     <strong>{selectedRun?.summary.pendientes_logisticos ?? pendingRunResults.length}</strong>
                     <span>Pendientes logísticos</span>
-                  </article>
+                  </button>
+                  <button
+                    type="button"
+                    className={`run-summary-card ${activeSummaryCard === "migrated" ? "active" : ""}`}
+                    onClick={() => setActiveSummaryCard(activeSummaryCard === "migrated" ? "" : "migrated")}
+                  >
+                    <strong>{newRunResults.filter((r) => r.exported_at !== null).length}</strong>
+                    <span>Registros migrados</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`run-summary-card ${activeSummaryCard === "to_migrate" ? "active" : ""}`}
+                    onClick={() => setActiveSummaryCard(activeSummaryCard === "to_migrate" ? "" : "to_migrate")}
+                  >
+                    <strong>{newRunResults.filter((r) => r.exported_at === null).length}</strong>
+                    <span>Registros por migrar</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`run-summary-card ${activeSummaryCard === "zero_amount" ? "active" : ""}`}
+                    onClick={() => setActiveSummaryCard(activeSummaryCard === "zero_amount" ? "" : "zero_amount")}
+                  >
+                    <strong>{runResults.filter((r) => r.ml_total !== null && Number(r.ml_total) === 0).length}</strong>
+                    <span>Registros con monto $0</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`run-summary-card ${activeSummaryCard === "returns" ? "active" : ""}`}
+                    onClick={() => setActiveSummaryCard(activeSummaryCard === "returns" ? "" : "returns")}
+                  >
+                    <strong>{runResults.filter((r) => r.category === "returns").length}</strong>
+                    <span>Devoluciones</span>
+                  </button>
                   <article className="run-summary-card">
                     <strong>{selectedRun?.summary.odoo_sin_numero_ignorados ?? 0}</strong>
                     <span>Odoo sin clave ignoradas</span>
                   </article>
                 </div>
+                {activeSummaryCard !== "" && activeSummaryCard !== "new" && (() => {
+                  const listMeta: Record<string, { title: string; items: ReconRunResult[]; canMoveToSpecial: boolean; isOdooOnly?: boolean }> = {
+                    matched: { title: "Coincidencias exactas", items: matchedRunResults, canMoveToSpecial: true },
+                    amount_mismatch: { title: "Diferencias de importe", items: mismatchRunResults, canMoveToSpecial: true },
+                    odoo_only: { title: "Exclusivas de Odoo", items: odooOnlyRunResults, canMoveToSpecial: true, isOdooOnly: true },
+                    special: { title: "Casos especiales", items: specialRunResults, canMoveToSpecial: false },
+                    non_comparable: { title: "No comparables", items: nonComparableRunResults, canMoveToSpecial: true },
+                    pending: { title: "Pendientes logísticos", items: pendingRunResults, canMoveToSpecial: true },
+                    migrated: {
+                      title: "Registros migrados",
+                      items: newRunResults.filter((r) => r.exported_at !== null),
+                      canMoveToSpecial: true,
+                    },
+                    to_migrate: {
+                      title: "Registros por migrar",
+                      items: newRunResults.filter((r) => r.exported_at === null),
+                      canMoveToSpecial: true,
+                    },
+                    zero_amount: {
+                      title: "Registros con monto $0",
+                      items: runResults.filter((r) => r.ml_total !== null && Number(r.ml_total) === 0),
+                      canMoveToSpecial: true,
+                    },
+                    returns: {
+                      title: "Devoluciones",
+                      items: runResults.filter((r) => r.category === "returns"),
+                      canMoveToSpecial: true,
+                    },
+                  };
+                  const currentList = listMeta[activeSummaryCard];
+                  if (!currentList) return null;
+                  const filtered = filterListResults(currentList.items, activeSummaryCard);
+                  const currentPageSize = getListPageSize(activeSummaryCard);
+                  const effectiveSize = currentPageSize === 0 ? Math.max(1, filtered.length) : currentPageSize;
+                  const currentPage = Math.min(getListPage(activeSummaryCard), Math.max(1, Math.ceil(filtered.length / effectiveSize)));
+                  const paged = filtered.slice((currentPage - 1) * effectiveSize, currentPage * effectiveSize);
+                  const selectedIds = listSelectedIds[activeSummaryCard] ?? [];
+                  const selectedSet = new Set(selectedIds);
+                  const f = getListFilter(activeSummaryCard);
+                  const visibleIds = paged.map((r) => r.id);
+                  const allVisibleSelected = visibleIds.length > 0 && visibleIds.every((id) => selectedSet.has(id));
+
+                  return (
+                    <div className="unified-run-list">
+                      <div className="section-heading export-section-heading">
+                        <h3>{currentList.title}</h3>
+                        <div className="export-selection-controls">
+                          <label className="run-results-page-size">
+                            <span>Registros por lista</span>
+                            <select
+                              value={currentPageSize}
+                              onChange={(e) => {
+                                const val = Number(e.target.value);
+                                setListPageSizes((prev) => ({ ...prev, [activeSummaryCard]: val }));
+                                setListPages((prev) => ({ ...prev, [activeSummaryCard]: 1 }));
+                              }}
+                            >
+                              <option value={10}>10</option>
+                              <option value={50}>50</option>
+                              <option value={100}>100</option>
+                              <option value={0}>Todas</option>
+                            </select>
+                          </label>
+                          <button
+                            type="button"
+                            className="secondary-button"
+                            disabled={visibleIds.length === 0}
+                            onClick={() => {
+                              if (allVisibleSelected) {
+                                setListSelectedIds((prev) => ({
+                                  ...prev,
+                                  [activeSummaryCard]: selectedIds.filter((id) => !visibleIds.includes(id)),
+                                }));
+                              } else {
+                                setListSelectedIds((prev) => ({
+                                  ...prev,
+                                  [activeSummaryCard]: Array.from(new Set([...selectedIds, ...visibleIds])),
+                                }));
+                              }
+                            }}
+                          >
+                            {allVisibleSelected ? "Quitar página" : "Seleccionar todas"}
+                          </button>
+                          <button
+                            type="button"
+                            className="secondary-button"
+                            disabled={selectedIds.length === 0}
+                            onClick={() => setListSelectedIds((prev) => ({ ...prev, [activeSummaryCard]: [] }))}
+                          >
+                            Limpiar selección
+                          </button>
+                          <button
+                            type="button"
+                            disabled={selectedIds.length === 0}
+                            onClick={() => {
+                              if (currentList.isOdooOnly) {
+                                void exportOdooOnlyRun(selectedRunId, selectedIds);
+                              } else {
+                                void exportGenericListResults(selectedRunId, selectedIds);
+                              }
+                            }}
+                          >
+                            Exportar seleccionadas ({selectedIds.length})
+                          </button>
+                          {currentList.canMoveToSpecial && canManageRuns && (
+                            <button
+                              type="button"
+                              className="secondary-button"
+                              disabled={selectedIds.length === 0}
+                              onClick={() => {
+                                void (async () => {
+                                  if (!selectedRunId || selectedIds.length === 0) return;
+                                  try {
+                                    const response = await api(`/api/v1/runs/${selectedRunId}/move-to-special`, {
+                                      method: "POST",
+                                      body: JSON.stringify({ result_ids: selectedIds }),
+                                    });
+                                    setListSelectedIds((prev) => ({ ...prev, [activeSummaryCard]: [] }));
+                                    const updatedResults = await api(`/api/v1/runs/${selectedRunId}/results`);
+                                    setRunResults(updatedResults);
+                                    setMessage(`${response.updated_count ?? selectedIds.length} registros movidos a Casos especiales.`);
+                                  } catch (err) {
+                                    showError(err instanceof Error ? err.message : "No se pudieron mover los registros");
+                                  }
+                                })();
+                              }}
+                            >
+                              Mover a Casos especiales ({selectedIds.length})
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <div className="table-wrap">
+                        <table>
+                          <thead>
+                            <tr>
+                              <th />
+                              <th>
+                                <div># de venta</div>
+                                <input
+                                  type="search"
+                                  value={f.saleSearch}
+                                  onChange={(e) => updateListFilter(activeSummaryCard, { saleSearch: e.target.value })}
+                                  placeholder="Filtrar #..."
+                                />
+                              </th>
+                              <th>
+                                <div>Fecha de venta</div>
+                                <div className="date-filter-inputs">
+                                  <input
+                                    type="date"
+                                    value={f.dateFrom}
+                                    onChange={(e) => updateListFilter(activeSummaryCard, { dateFrom: e.target.value })}
+                                    aria-label="Fecha desde"
+                                  />
+                                  <input
+                                    type="date"
+                                    value={f.dateTo}
+                                    onChange={(e) => updateListFilter(activeSummaryCard, { dateTo: e.target.value })}
+                                    aria-label="Fecha hasta"
+                                  />
+                                </div>
+                              </th>
+                              <th>
+                                <div>SKU</div>
+                                <input
+                                  type="search"
+                                  value={f.sku}
+                                  onChange={(e) => updateListFilter(activeSummaryCard, { sku: e.target.value })}
+                                  placeholder="Filtrar SKU..."
+                                />
+                              </th>
+                              <th>
+                                <div>Estado</div>
+                                <input
+                                  type="search"
+                                  value={f.status}
+                                  onChange={(e) => updateListFilter(activeSummaryCard, { status: e.target.value })}
+                                  placeholder="Filtrar estado..."
+                                />
+                              </th>
+                              <th>Total ML</th>
+                              <th>Total Odoo</th>
+                              <th>Motivo</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {paged.length === 0 ? (
+                              <tr>
+                                <td colSpan={8}>Sin registros para los filtros seleccionados.</td>
+                              </tr>
+                            ) : (
+                              paged.map((result) => (
+                                <tr key={result.id}>
+                                  <td>
+                                    <input
+                                      type="checkbox"
+                                      checked={selectedSet.has(result.id)}
+                                      onChange={(e) => {
+                                        const checked = e.target.checked;
+                                        setListSelectedIds((prev) => ({
+                                          ...prev,
+                                          [activeSummaryCard]: checked
+                                            ? [...selectedIds, result.id]
+                                            : selectedIds.filter((id) => id !== result.id),
+                                        }));
+                                      }}
+                                    />
+                                  </td>
+                                  <td>{result.sale_number ?? "-"}</td>
+                                  <td>{result.sale_date ?? "-"}</td>
+                                  <td>{result.sku ?? "-"}</td>
+                                  <td>{result.ml_status ?? "-"}</td>
+                                  <td>{result.ml_total !== null && result.ml_total !== undefined ? `$${result.ml_total}` : "-"}</td>
+                                  <td>{result.odoo_total !== null && result.odoo_total !== undefined ? `$${result.odoo_total}` : "-"}</td>
+                                  <td>{result.reason ?? "-"}</td>
+                                </tr>
+                              ))
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
+                      <Pagination
+                        itemCount={filtered.length}
+                        page={currentPage}
+                        pageSize={effectiveSize}
+                        onPageChange={(nextPage) => setListPages((prev) => ({ ...prev, [activeSummaryCard]: nextPage }))}
+                      />
+                    </div>
+                  );
+                })()}
+                {activeSummaryCard === "new" && (
+                <>
                 <div className="section-heading export-section-heading">
                   <h3>Registros nuevos</h3>
                   <div className="export-selection-controls">
@@ -1694,6 +2078,10 @@ function App() {
                     />
                   </>
                 )}
+                </>
+                )}
+                {false && (
+                <>
                 <div className="section-heading export-section-heading">
                   <h3>Coincidencias exactas</h3>
                   <div className="export-selection-controls">
@@ -2067,6 +2455,8 @@ function App() {
                     pageSize={resultsPageSize}
                     onPageChange={setPendingResultsPage}
                   />
+                </>
+                )}
                 </>
                 )}
               </div>

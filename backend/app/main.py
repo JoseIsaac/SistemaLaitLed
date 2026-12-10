@@ -1608,6 +1608,7 @@ def list_run_results(run_id: str, db: DbSession = Depends(get_db), user: User = 
             "sale_date": normalize_result_date(
                 export_details.get("order_date") if isinstance(export_details, dict) else None
             ),
+            "ml_status": export_details.get("ml_status") if isinstance(export_details, dict) else None,
             "sku": sku,
             "units": units,
             "ml_total": item.ml_total,
@@ -1873,6 +1874,105 @@ def export_odoo_only_run(
         output,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f'attachment; filename="laitled-ventas-solo-en-odoo-{run_id[:8]}.xlsx"'},
+    )
+
+
+@app.post("/api/v1/runs/{run_id}/export-list")
+def export_run_list(
+    run_id: str,
+    payload: RunExportRequest,
+    db: DbSession = Depends(get_db),
+    user: User = Depends(require_user),
+):
+    require_module_permission("cruce", "read", user, ("cruce.ver",))
+    run = db.query(ReconRun).filter(ReconRun.id == run_id).first()
+    if not run:
+        raise HTTPException(status_code=404, detail="Corrida no encontrada")
+    if not payload.result_ids:
+        raise HTTPException(status_code=400, detail="Seleccione al menos un registro para exportar.")
+    if len(payload.result_ids) != len(set(payload.result_ids)):
+        raise HTTPException(status_code=400, detail="La selección contiene registros duplicados.")
+
+    results = []
+    for start in range(0, len(payload.result_ids), EXPORT_QUERY_BATCH_SIZE):
+        results.extend(
+            db.query(ReconRunResult).filter(
+                ReconRunResult.run_id == run_id,
+                ReconRunResult.id.in_(payload.result_ids[start:start + EXPORT_QUERY_BATCH_SIZE]),
+            ).all()
+        )
+    if len(results) != len(payload.result_ids):
+        raise HTTPException(
+            status_code=400,
+            detail="Uno o más registros seleccionados no pertenecen a esta corrida.",
+        )
+
+    workbook = openpyxl.Workbook()
+    sheet = workbook.active
+    sheet.title = "Resultados"
+    sheet.append([
+        "# de venta",
+        "Fecha de venta",
+        "SKU",
+        "Unidades",
+        "Estado",
+        "Total ML",
+        "Total Odoo",
+        "Diferencia",
+        "Filas ML",
+        "Motivo",
+    ])
+    for item in results:
+        export_details = json.loads(item.export_details) if item.export_details else {}
+        package_details = json.loads(item.package_details) if item.package_details else None
+        order_lines = export_details.get("order_lines") if isinstance(export_details, dict) else None
+        first_line = order_lines[0] if isinstance(order_lines, list) and order_lines else None
+        if package_details:
+            first_product = next(
+                (p for p in package_details if isinstance(p, dict) and p.get("sku")),
+                None,
+            )
+            sku = first_product.get("sku") if first_product else None
+            units = None
+        else:
+            sku = first_line.get("sku") if isinstance(first_line, dict) else None
+            units = first_line.get("units") if isinstance(first_line, dict) else None
+        sale_date = normalize_result_date(
+            export_details.get("order_date") if isinstance(export_details, dict) else None
+        )
+        ml_status = export_details.get("ml_status") if isinstance(export_details, dict) else None
+        diff = (
+            f"{Decimal(item.ml_total) - Decimal(item.odoo_total):+.2f}"
+            if item.ml_total is not None and item.odoo_total is not None
+            else None
+        )
+        sheet.append([
+            item.sale_number or "",
+            sale_date or "",
+            sku or "",
+            units if units is not None else "",
+            ml_status or "",
+            item.ml_total or "",
+            item.odoo_total or "",
+            diff or "",
+            item.ml_row_count,
+            item.reason or "",
+        ])
+
+    output = io.BytesIO()
+    workbook.save(output)
+    output.seek(0)
+    add_audit(
+        db,
+        user.id,
+        "runs.export_list",
+        f"Corrida {run_id}: {len(results)} registros exportados",
+    )
+    db.commit()
+    return StreamingResponse(
+        output,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="laitled-resultados-{run_id[:8]}.xlsx"'},
     )
 
 
